@@ -85,8 +85,12 @@ function readPreferences() {
   return Object.fromEntries(["regular", "season"].map((server) => {
     const saved = stored?.[server];
     const filters = saved?.filters;
+    const tool = saved?.tool === "stamina" ? "stamina" : saved?.tool === "tasks" ? "tasks" : "raids";
+    const sort = ["power", "level", "pending"].includes(saved?.sort) ? saved.sort : "default";
     return [server, {
-      tool: saved?.tool === "stamina" ? "stamina" : "raids",
+      tool,
+      sort,
+      showArchived: saved?.showArchived === true,
       filters: {
         raids: filters?.raids === "raid" ? "raid" : "all",
         stamina: filters?.stamina === "stamina" ? "stamina" : "all",
@@ -339,11 +343,12 @@ byId("undo-record").addEventListener("click", () => {
   if (undo) undo();
 });
 
-function recordCompletion(changes, message) {
+function recordCompletion(changes, message, options = {}) {
   if (!changes.length) return;
   const date = state.dailyDate;
   const saved = saveState();
-  render();
+  if (typeof options.afterSave === "function") options.afterSave();
+  else render();
   showToast(saved ? message : message + "，请导出备份", () => {
     resetAtBoundary();
     if (state.dailyDate !== date) {
@@ -388,9 +393,15 @@ function renderOverview() {
   const selected = state.activeServer === "regular" ? regular : season;
   byId("regular-summary").textContent = summaryText(regular);
   byId("season-summary").textContent = summaryText(season);
-  byId("roster-meta").textContent = selected.accountCount + " 个账号 · " + selected.zoneCount + " 个区服 · " + selected.characterCount + " 个角色";
+  const archivedText = selected.archivedCount ? "（含 " + selected.archivedCount + " 已归档）" : "";
+  byId("roster-meta").textContent = selected.accountCount + " 个账号 · " + selected.zoneCount + " 个区服 · " + selected.characterCount + " 个角色" + archivedText;
   byId("tool-raid-summary").textContent = "可打 " + selected.raidsPending + " 项 · 已打 " + selected.raidsDoneToday + " 次";
   byId("tool-stamina-summary").textContent = "待刷 " + selected.staminaPending + " · 已刷 " + selected.staminaDone;
+  const tasksSummary = byId("tool-tasks-summary");
+  if (tasksSummary) {
+    tasksSummary.textContent = window.JingheFeatures?.tasksSummaryText(state.servers[state.activeServer]) || "暂无清单项";
+  }
+  window.JingheFeatures?.refreshOverview();
   if (currentTool() !== "raids") return;
   const overview = byId("raid-overview");
   overview.hidden = !selected.characterCount;
@@ -522,11 +533,12 @@ function staminaButton(account, zone, character, content) {
   const control = taskButton(content, "stamina-toggle", {
     ...entryData(account, zone, character), action: "stamina",
   }, character.staminaDone);
+  control.append(make("span", "stamina-status-badge", character.staminaDone ? "已刷" : "待刷"));
   control.setAttribute("aria-label", entryName(account, zone, character) + "体力已刷");
   return control;
 }
 
-function characterIdentity(character) {
+function characterIdentity(character, includeMeta = true) {
   const identity = make("span", "character-identity",
     make("span", "character-avatar", nameBadge(character.name, "角")),
     make("strong", "character-name", character.name)
@@ -536,13 +548,31 @@ function characterIdentity(character) {
     character.power && "战力 " + character.power,
   ].filter(Boolean);
   if (profile.length) identity.append(make("small", "character-details", profile.join(" · ")));
-  return identity;
+  if (!includeMeta) return identity;
+  const hasBadges = Boolean(character.job || character.tags?.length || character.archived);
+  if (!hasBadges && !character.note) return identity;
+  const block = make("div", "character-identity-block", identity);
+  if (hasBadges) {
+    const badges = make("div", "character-meta-badges");
+    if (character.job) badges.append(make("span", "character-badge character-badge--job", character.job));
+    for (const tag of character.tags || []) {
+      badges.append(make("span", "character-badge character-badge--tag", tag));
+    }
+    if (character.archived) badges.append(make("span", "character-badge character-badge--archived", "已归档"));
+    block.append(badges);
+  }
+  if (character.note) block.append(make("p", "character-note", character.note));
+  return block;
 }
 
-function characterActions(account, zone, character) {
+function characterActions(account, zone, character, charIndex, totalChars) {
   const actions = [
-    entryButton("改名", "rename-character", account, zone, character),
+    entryButton("编辑资料", "edit-character", account, zone, character),
   ];
+  if (preferences[state.activeServer].sort === "default" && totalChars > 1) {
+    if (charIndex > 0) actions.push(entryButton("上移", "move-character-up", account, zone, character));
+    if (charIndex < totalChars - 1) actions.push(entryButton("下移", "move-character-down", account, zone, character));
+  }
   if (account.zones.length > 1) {
     actions.push(entryButton("移动区服", "move-character", account, zone, character));
   }
@@ -551,17 +581,25 @@ function characterActions(account, zone, character) {
 }
 
 function raidCanRecord(account, character, raid) {
-  return Boolean(raid) && Tracker.raidClearBlockers(account, character, raid).length === 0;
+  return Boolean(
+    raid && !Tracker.isCharacterArchived(character) && !Tracker.isRaidIgnored(character, raid.name) &&
+    Tracker.raidClearBlockers(account, character, raid).length === 0
+  );
 }
 
 function renderRaidAvailability(entry, account, character, raid) {
+  const ignored = Tracker.isRaidIgnored(character, raid.name);
+  const archived = Tracker.isCharacterArchived(character);
   const blockers = Tracker.raidClearBlockers(account, character, raid);
   const record = entry.querySelector(".raid-toggle");
+  const label = entry.querySelector(".raid-record-label");
   const notice = entry.querySelector(".raid-blockers");
-  record.disabled = blockers.length > 0;
+  entry.classList.toggle("is-ignored", ignored);
+  if (label) label.textContent = ignored ? "已忽略" : "记 1 次";
+  record.disabled = blockers.length > 0 || ignored || archived;
   notice.hidden = !blockers.length;
   notice.textContent = blockers.length ? blockers.map((limit) => RAID_LIMIT_LABELS[limit]).join("、") + "额度已用完" : "";
-  record.title = notice.textContent;
+  record.title = ignored ? "该角色已忽略此团本，可在编辑资料中恢复" : notice.textContent;
 }
 
 function renderRaid(account, zone, character, raid, defaultMaximum) {
@@ -615,10 +653,12 @@ function renderRaid(account, zone, character, raid, defaultMaximum) {
 }
 
 function renderCharacter(account, zone, character, maxAttempts) {
-  const actions = characterActions(account, zone, character);
+  const realIndex = zone.characters.findIndex((item) => item.id === character.id);
+  const actions = characterActions(account, zone, character, realIndex, zone.characters.length);
   const tone = "character-tone-" + toneIndex(character.id, 8);
+  const archivedClass = character.archived ? " is-archived" : "";
   if (currentTool() === "stamina") {
-    return make("div", "stamina-row " + tone, staminaButton(account, zone, character, characterIdentity(character)), actions);
+    return make("div", "stamina-row " + tone + archivedClass, staminaButton(account, zone, character, characterIdentity(character, true)), actions);
   }
   if (state.activeServer === "regular") {
     const quota = Tracker.getCharacterRaidQuota(character);
@@ -629,8 +669,8 @@ function renderCharacter(account, zone, character, maxAttempts) {
       + (quota ? "，剩余 " + quota.remaining + " 次，上限 " + quota.maxAttempts : "，未设置"));
     actions.prepend(edit);
   }
-  return make("div", "character-card " + tone,
-    make("div", "character-header", characterIdentity(character), actions),
+  return make("div", "character-card " + tone + archivedClass,
+    make("div", "character-header", characterIdentity(character, true), actions),
     make("div", "raid-list", ...character.raids.map((raid) => renderRaid(account, zone, character, raid, maxAttempts)))
   );
 }
@@ -663,11 +703,12 @@ function renderZone(account, zone, characters, maxAttempts) {
 function accountProgress(account, collapsed) {
   const characters = account.zones.flatMap((zone) => zone.characters);
   if (!collapsed) return account.zones.length + " 个区服 · " + characters.length + " 个角色";
+  const activeCharacters = characters.filter((character) => !Tracker.isCharacterArchived(character));
   if (currentTool() === "stamina") {
-    const pending = characters.filter((character) => !character.staminaDone).length;
+    const pending = activeCharacters.filter((character) => !character.staminaDone).length;
     return "体力待刷 " + pending;
   }
-  const raids = characters.reduce((sum, character) => (
+  const raids = activeCharacters.reduce((sum, character) => (
     sum + character.raids.filter((raid) => raidCanRecord(account, character, raid)).length
   ), 0);
   return "副本待打 " + raids;
@@ -718,8 +759,14 @@ function renderAccount(account, zones, maxAttempts, index, searching) {
   const batch = entryButton("批量记录", "open-batch", account);
   batch.disabled = !account.zones.some((zone) => zone.characters.length);
   const more = [entryButton("改名", "rename-account", account)];
+  const accounts = currentServer().accounts;
+  const accountPos = accounts.findIndex((item) => item.id === account.id);
+  if (accounts.length > 1) {
+    if (accountPos > 0) more.push(entryButton("上移账号", "move-account-up", account));
+    if (accountPos >= 0 && accountPos < accounts.length - 1) more.push(entryButton("下移账号", "move-account-down", account));
+  }
   if (currentTool() === "stamina") {
-    const characters = account.zones.flatMap((zone) => zone.characters);
+    const characters = account.zones.flatMap((zone) => zone.characters).filter((c) => !Tracker.isCharacterArchived(c));
     if (characters.length) {
       const allDone = characters.every((character) => character.staminaDone);
       more.push(entryButton(allDone ? "取消全部已刷" : "本账号全部已刷", "stamina-all", account));
@@ -740,6 +787,8 @@ function renderAccount(account, zones, maxAttempts, index, searching) {
   content.id = contentId;
   content.hidden = collapsed;
   const card = make("article", "account-card account-tone-" + (index % 6), header);
+  card.dataset.account = account.id;
+  card.dataset.toneIndex = String(index % 6);
   if (state.activeServer === "regular" && currentTool() === "raids") {
     card.append(accountRaidQuotas(account, currentServer()));
   }
@@ -748,29 +797,87 @@ function renderAccount(account, zones, maxAttempts, index, searching) {
   return card;
 }
 
+function powerScore(value) {
+  if (typeof value !== "string" && typeof value !== "number") return -1;
+  const raw = String(value).replace(/,/g, "").trim();
+  const match = raw.match(/^(\d+(?:\.\d+)?)([万亿兆])?$/);
+  if (!match) return -1;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num)) return -1;
+  const mult = match[2] === "万" ? 1e4 : match[2] === "亿" ? 1e8 : match[2] === "兆" ? 1e12 : 1;
+  return num * mult;
+}
+
+function characterPendingCount(account, character, tool) {
+  if (Tracker.isCharacterArchived(character)) return -1;
+  if (tool === "stamina") return character.staminaDone ? 0 : 1;
+  return character.raids.filter((raid) => raidCanRecord(account, character, raid)).length;
+}
+
+function sortCharacters(account, characters, sortMode, tool) {
+  if (sortMode === "default" || characters.length < 2) return characters;
+  return characters.slice().sort((left, right) => {
+    const leftArch = Tracker.isCharacterArchived(left) ? 1 : 0;
+    const rightArch = Tracker.isCharacterArchived(right) ? 1 : 0;
+    if (leftArch !== rightArch) return leftArch - rightArch;
+    if (sortMode === "power") return powerScore(right.power) - powerScore(left.power);
+    if (sortMode === "level") return (right.level || 0) - (left.level || 0);
+    if (sortMode === "pending") return characterPendingCount(account, right, tool) - characterPendingCount(account, left, tool);
+    return 0;
+  });
+}
+
+function serverHasArchived(server) {
+  return server.accounts.some((account) => account.zones.some((zone) => zone.characters.some(Tracker.isCharacterArchived)));
+}
+
 function renderAccounts() {
   const server = currentServer();
+  const prefs = preferences[state.activeServer];
   const filter = currentFilter();
   const term = currentSearch();
   const stamina = currentTool() === "stamina";
+  const hasArchived = serverHasArchived(server);
+  const archivedBtn = byId("toggle-archived");
+  if (archivedBtn) {
+    archivedBtn.hidden = !hasArchived;
+    archivedBtn.setAttribute("aria-pressed", String(prefs.showArchived));
+    archivedBtn.textContent = prefs.showArchived ? "隐藏已归档" : "显示已归档";
+  }
+  const sortSelect = byId("role-sort");
+  if (sortSelect) {
+    sortSelect.hidden = !server.accounts.length;
+    sortSelect.value = prefs.sort;
+  }
   searchInput.hidden = !server.accounts.length;
   searchClear.hidden = searchInput.hidden || !searchInput.value;
   searchClear.disabled = searchClear.hidden;
   const matches = (name) => searchKey(name).includes(term);
+  const matchesCharacter = (character) => (
+    matches(character.name) ||
+    (character.job && matches(character.job)) ||
+    (character.note && matches(character.note)) ||
+    (character.tags && character.tags.some(matches))
+  );
   const cards = [];
   let matchingCharacters = 0;
   for (const account of server.accounts) {
     const accountMatches = matches(account.name);
     const zones = account.zones.flatMap((zone) => {
       const zoneMatches = accountMatches || matches(zone.name);
-      const characters = zone.characters.flatMap((character) => {
-        const roleMatches = zoneMatches || matches(character.name);
-        if (stamina) return roleMatches && (filter !== "stamina" || !character.staminaDone) ? [character] : [];
+      const filtered = zone.characters.flatMap((character) => {
+        const archived = Tracker.isCharacterArchived(character);
+        if (archived && !prefs.showArchived && !term) return [];
+        const roleMatches = zoneMatches || matchesCharacter(character);
+        if (stamina) {
+          return roleMatches && (filter !== "stamina" || (!archived && !character.staminaDone)) ? [character] : [];
+        }
         if (roleMatches && filter === "all") return [character];
         const raids = character.raids.filter((raid) => (roleMatches || matches(raid.name)) &&
           (filter !== "raid" || raidCanRecord(account, character, raid)));
         return raids.length ? [{ ...character, raids }] : [];
       });
+      const characters = sortCharacters(account, filtered, prefs.sort, currentTool());
       matchingCharacters += characters.length;
       return characters.length || (filter === "all" && zoneMatches) ? [{ zone, characters }] : [];
     });
@@ -829,14 +936,26 @@ function render() {
   toolNav.setAttribute("aria-label", serverLabel + "记录工具");
   byId("workspace-subtitle").textContent = tool === "stamina"
     ? "北京时间 06:00 重置体力完成标记"
-    : "北京时间 06:00 重置今日已打标记，保留副本剩余次数";
+    : tool === "tasks"
+      ? "每日项目 06:00 重置 · 每周项目周一 06:00 重置"
+      : "北京时间 06:00 重置今日已打标记，保留副本剩余次数";
   byId("raid-settings").hidden = tool !== "raids";
+  const workToolbar = byId("work-toolbar");
+  const customTasksPanel = byId("custom-tasks-panel");
+  if (workToolbar) workToolbar.hidden = tool === "tasks";
+  accountList.hidden = tool === "tasks";
+  if (customTasksPanel) customTasksPanel.hidden = tool !== "tasks";
   renderStorageStatus();
 
   renderOverview();
   if (tool === "raids") renderSettings();
-  renderFilters();
-  renderAccounts();
+  if (tool === "tasks") {
+    byId("reset-daily").disabled = !characterTotal(currentServer());
+    window.JingheFeatures?.renderTasksPanel();
+  } else {
+    renderFilters();
+    renderAccounts();
+  }
   if (raidCatalogDialog.open) renderRaidCatalog();
   if (restoreDialog.open) renderRaidRestorePreview();
   if (raidClearsDialog.open) renderRaidClearsDialog();
@@ -875,6 +994,7 @@ function openAction(title, message, options, confirm) {
   byId("name-label").textContent = options.nameLabel || "";
   input.disabled = nameField.hidden;
   input.required = !nameField.hidden;
+  input.maxLength = options.maxLength || 40;
   input.value = options.value || "";
   const choices = byId("choice-field");
   const select = byId("action-choice");
@@ -1216,6 +1336,7 @@ byId("raid-restore-form").addEventListener("submit", async (event) => {
   for (const control of controls) byId(control).disabled = true;
   byId("confirm-raid-restore").disabled = true;
   try {
+    Tracker.markRaidCycleReset(next, Date.now());
     const saved = await saveRestorable("恢复副本次数", {
       ...state,
       servers: { ...state.servers, [id]: next },
@@ -1284,20 +1405,51 @@ function applyRecordChange(ref, target, after) {
   return { ref, before, after };
 }
 
-function recordProgress(ref, record) {
+function recordProgress(ref, record, sourceControl = null) {
   const { server, account, character, raid } = record;
+  const prefs = preferences[state.activeServer];
+  const canPatchInPlace = currentFilter() === "all" && !currentSearch() && prefs.sort !== "pending";
   if (ref.raid) {
     if (!raid) return;
     const clearId = Tracker.recordRaidClear(server, account, character, raid);
     if (clearId) {
-      recordCompletion([{ ref, clearId }], "已记录 1 次通关");
+      recordCompletion([{ ref, clearId }], "已记录 1 次通关", {
+        afterSave: canPatchInPlace ? () => {
+          const oldCard = Array.from(accountList.querySelectorAll(".account-card"))
+            .find((el) => el.dataset.account === account.id);
+          if (!oldCard) { render(); return; }
+          const toneIndexValue = Number(oldCard.dataset.toneIndex || 0);
+          const zones = account.zones.map((zone) => {
+            const list = zone.characters.filter((item) => prefs.showArchived || !Tracker.isCharacterArchived(item));
+            return { zone, characters: sortCharacters(account, list, prefs.sort, currentTool()) };
+          });
+          const nextCard = renderAccount(account, zones, server.maxAttempts, toneIndexValue, false);
+          const wasFocused = sourceControl && document.activeElement === sourceControl;
+          oldCard.replaceWith(nextCard);
+          if (wasFocused) {
+            const replacement = Array.from(nextCard.querySelectorAll("button[data-action='raid']"))
+              .find((btn) => btn.dataset.zone === ref.zone && btn.dataset.character === ref.character && btn.dataset.raid === ref.raid);
+            replacement?.focus({ preventScroll: true });
+          }
+          renderOverview();
+        } : undefined,
+      });
     } else {
       render();
     }
   } else if (character) {
     const staminaDone = !character.staminaDone;
     const change = applyRecordChange(ref, character, { staminaDone });
-    recordCompletion([change], staminaDone ? "已记录体力完成" : "已取消体力完成标记");
+    recordCompletion([change], staminaDone ? "已记录体力完成" : "已取消体力完成标记", {
+      afterSave: canPatchInPlace && sourceControl ? () => {
+        sourceControl.setAttribute("aria-pressed", String(staminaDone));
+        const check = sourceControl.querySelector(".task-check");
+        if (check) check.textContent = staminaDone ? "✓" : "";
+        const badge = sourceControl.querySelector(".stamina-status-badge");
+        if (badge) badge.textContent = staminaDone ? "已刷" : "待刷";
+        renderOverview();
+      } : undefined,
+    });
   }
 }
 
@@ -1350,7 +1502,9 @@ byId("raid-clears-list").addEventListener("click", (event) => {
 });
 
 function toggleAccountStamina(ref, account) {
-  const characters = account.zones.flatMap((zone) => zone.characters.map((character) => ({ zone, character })));
+  const characters = account.zones.flatMap((zone) => zone.characters
+    .filter((character) => !Tracker.isCharacterArchived(character))
+    .map((character) => ({ zone, character })));
   if (!characters.length) return;
   const staminaDone = characters.some(({ character }) => !character.staminaDone);
   const changes = characters
@@ -1506,19 +1660,29 @@ function addCharacter(ref) {
     showToast(maximum);
     return;
   }
-  openName("添加角色", "角色名称", "", (name) => {
+  openAction("添加角色", "可一次添加多个角色，用逗号或顿号分隔。", {
+    nameLabel: "角色名称", value: "", confirmLabel: "保存", maxLength: 400,
+  }, (raw) => {
     resetAtBoundary();
     const { server, zone } = records(ref);
     if (!zone) return;
-    if (characterTotal(server) >= Tracker.CHARACTER_LIMIT) {
+    const names = raw.split(/[,，、\n]+/).map((item) => item.trim()).filter(Boolean);
+    if (!names.length) return;
+    if (names.some((item) => item.length > 40)) {
+      showToast("单个角色名称最多 40 个字符");
+      return;
+    }
+    if (characterTotal(server) + names.length > Tracker.CHARACTER_LIMIT) {
       showToast(maximum);
       return;
     }
     changeFilter("all");
     editRecord(() => {
       const current = records(ref);
-      current.zone.characters.push(Tracker.createCharacter(name, current.server.activeRaids, current.server.maxAttempts));
-    }, "角色已添加");
+      for (const name of names) {
+        current.zone.characters.push(Tracker.createCharacter(name, current.server.activeRaids, current.server.maxAttempts));
+      }
+    }, names.length > 1 ? "已添加 " + names.length + " 个角色" : "角色已添加");
   });
 }
 
@@ -1671,7 +1835,7 @@ accountList.addEventListener("click", (event) => {
   switch (ref.action) {
     case "stamina":
     case "raid":
-      recordProgress(ref, record);
+      recordProgress(ref, record, control);
       break;
     case "stamina-all":
       toggleAccountStamina(ref, record.account);
@@ -1717,6 +1881,31 @@ accountList.addEventListener("click", (event) => {
       break;
     case "move-character":
       moveCharacter(ref);
+      break;
+    case "edit-character":
+      window.JingheFeatures?.openCharacterEdit(ref);
+      break;
+    case "move-character-up":
+    case "move-character-down":
+      if (record.zone && record.character) editRecord(() => {
+        const list = records(ref).zone?.characters;
+        const idx = list ? list.findIndex((item) => item.id === ref.character) : -1;
+        const nextIdx = ref.action === "move-character-up" ? idx - 1 : idx + 1;
+        if (idx >= 0 && nextIdx >= 0 && nextIdx < list.length) {
+          [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+        }
+      });
+      break;
+    case "move-account-up":
+    case "move-account-down":
+      editRecord(() => {
+        const list = state.servers[state.activeServer].accounts;
+        const idx = list.findIndex((item) => item.id === ref.account);
+        const nextIdx = ref.action === "move-account-up" ? idx - 1 : idx + 1;
+        if (idx >= 0 && nextIdx >= 0 && nextIdx < list.length) {
+          [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+        }
+      });
       break;
     case "rename-account":
     case "rename-zone":
@@ -1819,7 +2008,7 @@ function renderBatchOptions() {
     const group = make("fieldset", "batch-group", make("legend", "", zone.name));
     for (const character of zone.characters) {
       const raid = raidName ? character.raids.find((entry) => entry.name === raidName) : null;
-      if (raidName ? !raidCanRecord(account, character, raid) : character.staminaDone) continue;
+      if (raidName ? !raidCanRecord(account, character, raid) : (Tracker.isCharacterArchived(character) || character.staminaDone)) continue;
       const input = make("input", "");
       input.type = "checkbox";
       Object.assign(input.dataset, { zone: zone.id, character: character.id });
@@ -2120,6 +2309,39 @@ deviceSync = window.JingheSync.mount({
     return true;
   },
 });
+
+byId("role-sort")?.addEventListener("change", (event) => {
+  const next = event.target.value;
+  if (!["default", "power", "level", "pending"].includes(next)) return;
+  preferences[state.activeServer].sort = next;
+  savePreferences();
+  renderAccounts();
+});
+
+byId("toggle-archived")?.addEventListener("click", () => {
+  const prefs = preferences[state.activeServer];
+  prefs.showArchived = !prefs.showArchived;
+  savePreferences();
+  renderAccounts();
+});
+
+window.JingheApp = {
+  getState: () => state,
+  currentServer,
+  currentTool,
+  records,
+  editRecord,
+  saveRestorable,
+  resetAtBoundary,
+  render,
+  renderOverview,
+  renderRecoveryPoints,
+  showToast,
+  openRaidRestore: () => byId("restore-raids").click(),
+  getSync: () => deviceSync,
+  getMarket: () => market,
+  closeMenus,
+};
 
 window.JingheRosterImport.mount({
   tracker: Tracker,

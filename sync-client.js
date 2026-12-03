@@ -3,6 +3,7 @@
   "use strict";
 
   const POLL_DELAY = 10000;
+  const SSE_POLL_DELAY = 30000;
   const EDIT_DELAY = 350;
   const MAX_RETRY_DELAY = 60000;
   const CHECKPOINT_KEY = "jinghe-assistant-sync-checkpoint-v1";
@@ -24,7 +25,14 @@
     databasePromise = new Promise((resolve, reject) => {
       const request = window.indexedDB.open(CHECKPOINT_KEY, 1);
       request.onupgradeneeded = () => request.result.createObjectStore(CHECKPOINT_STORE);
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const database = request.result;
+        database.onversionchange = () => {
+          database.close();
+          databasePromise = undefined;
+        };
+        resolve(database);
+      };
       request.onerror = () => reject(request.error);
       request.onblocked = () => reject(new Error("同步缓存暂不可用"));
     }).catch((error) => {
@@ -90,11 +98,11 @@
     }
   }
 
-  async function request(path, method = "GET", body) {
+  async function request(path, method = "GET", body, extraHeaders = {}) {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 15000);
     try {
-      const headers = { Accept: "application/json" };
+      const headers = { Accept: "application/json", ...extraHeaders };
       if (body !== undefined) headers["Content-Type"] = "application/json";
       const response = await window.fetch("/api/sync/" + path, {
         method,
@@ -104,6 +112,7 @@
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
+      if (response.status === 304) return { notModified: true };
       const payload = await response.json().catch(() => null);
       if (!response.ok) {
         const message = typeof payload?.error === "string" ? payload.error : "同步服务暂不可用";
@@ -165,10 +174,51 @@
     let scheduledAt = Infinity;
     let retryDelay = 0;
     let nextRetryAt = 0;
+    let eventSource = null;
+    let sseConnected = false;
     let display = { text: "正在检查同步状态", short: "检查中", kind: "pending" };
 
     function isOnline() {
       return window.navigator.onLine !== false;
+    }
+
+    function closeStream() {
+      sseConnected = false;
+      if (!eventSource) return;
+      eventSource.close();
+      eventSource = null;
+    }
+
+    function ensureStream() {
+      if (!authenticated || !isOnline() || document.hidden || typeof window.EventSource !== "function") {
+        closeStream();
+        return;
+      }
+      if (eventSource) return;
+      const source = new window.EventSource("/api/sync/events");
+      eventSource = source;
+      source.addEventListener("open", () => {
+        if (eventSource === source) sseConnected = true;
+      });
+      source.addEventListener("revision", (event) => {
+        if (eventSource !== source) return;
+        sseConnected = true;
+        try {
+          const data = JSON.parse(event.data);
+          if (Number.isSafeInteger(data?.revision) && data.revision !== checkpoint?.base?.revision) {
+            wake(0, true);
+          }
+        } catch {
+          // Ignore malformed SSE payload.
+        }
+      });
+      source.addEventListener("error", () => {
+        if (eventSource !== source) return;
+        sseConnected = false;
+        if (source.readyState === window.EventSource.CLOSED) {
+          closeStream();
+        }
+      });
     }
 
     function textFor(value) {
@@ -451,7 +501,14 @@
 
     async function syncState(choice) {
       if (!checkpoint) checkpoint = await readCheckpoint();
-      let remote = parseServerState(await request("state"));
+      const baseRevision = checkpoint.base?.revision;
+      const headers = !choice && Number.isSafeInteger(baseRevision)
+        ? { "If-None-Match": `"rev-${baseRevision}"` }
+        : {};
+      const stateResponse = await request("state", "GET", undefined, headers);
+      let remote = stateResponse?.notModified && checkpoint.base
+        ? checkpoint.base
+        : parseServerState(stateResponse);
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const stale = await reconcile(remote, choice);
         if (!stale) return;
@@ -471,6 +528,7 @@
         setup = status.needsSetup === true ? { requiresSetupCode: status.requiresSetupCode === true } : null;
       }
       if (!authenticated) {
+        closeStream();
         conflict = null;
         if (setup) {
           showSetup();
@@ -480,6 +538,7 @@
         }
         return;
       }
+      ensureStream();
       await syncState();
     }
 
@@ -491,7 +550,13 @@
     function wake(delay = 0, urgent = false) {
       if (!isOnline()) {
         stopTimer();
+        closeStream();
         showOffline();
+        return;
+      }
+      if (document.hidden && !urgent && delay > EDIT_DELAY) {
+        stopTimer();
+        closeStream();
         return;
       }
       if (busy) {
@@ -520,6 +585,7 @@
       }
       if (error?.status === 401) {
         authenticated = false;
+        closeStream();
         changingPassword = false;
         passwordForm.reset();
         conflict = null;
@@ -556,7 +622,8 @@
       } finally {
         busy = false;
         render();
-        const delay = rerun ? EDIT_DELAY : POLL_DELAY;
+        const pollDelay = sseConnected ? SSE_POLL_DELAY : POLL_DELAY;
+        const delay = rerun ? EDIT_DELAY : pollDelay;
         rerun = false;
         wake(delay);
       }
@@ -663,6 +730,7 @@
       execute(async () => {
         await request("logout", "POST");
         authenticated = false;
+        closeStream();
         conflict = null;
         hidePasswordEditor();
         showLocal();
@@ -684,15 +752,23 @@
     });
     window.addEventListener("focus", () => wake(0, true));
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) wake(0, true);
+      if (document.hidden) {
+        closeStream();
+        if (!rerun) stopTimer();
+      } else {
+        ensureStream();
+        wake(0, true);
+      }
     });
     window.addEventListener("online", () => {
       retryDelay = 0;
       nextRetryAt = 0;
+      ensureStream();
       wake(0, true);
     });
     window.addEventListener("offline", () => {
       stopTimer();
+      closeStream();
       showOffline();
     });
     window.addEventListener("hashchange", readSetupLink);
@@ -707,6 +783,15 @@
           show("本机的新更改正在等待同步。", "待同步", "pending");
         }
         wake(EDIT_DELAY);
+      },
+      isAuthenticated() {
+        return authenticated;
+      },
+      fetchHistory() {
+        return request("history");
+      },
+      fetchHistorySnapshot(revision) {
+        return request("history?revision=" + encodeURIComponent(String(revision)));
       },
     };
   }

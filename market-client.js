@@ -41,7 +41,9 @@
     const ratio = document.getElementById("market-ratio");
     const status = document.getElementById("market-status");
     const retry = document.getElementById("market-retry");
+    const manualRefresh = document.getElementById("market-manual-refresh");
     const snapshots = new Map();
+    const forceCooldownUntil = new Map();
     let selectedServer;
     let activeRequest;
     let nextRefresh = 0;
@@ -84,9 +86,12 @@
       setStatus(labels.join(" · "), snapshot.stale);
     }
 
-    async function refresh() {
+    async function refresh(force = false) {
       const server = selectedServer;
       const cached = currentSnapshot();
+      const now = Date.now();
+      const useForce = Boolean(force) && now >= (forceCooldownUntil.get(server) || 0);
+      if (useForce) forceCooldownUntil.set(server, now + 60000);
       activeRequest?.abort();
       const controller = new AbortController();
       activeRequest = controller;
@@ -96,9 +101,11 @@
         setStatus("正在获取报价…");
       }
       retry.disabled = true;
+      if (manualRefresh) manualRefresh.disabled = true;
       const timer = window.setTimeout(() => controller.abort(), 20000);
       try {
-        const response = await window.fetch("/api/market/quotes?server=" + server, {
+        const query = "/api/market/quotes?server=" + server + (useForce ? "&force=1" : "");
+        const response = await window.fetch(query, {
           cache: "no-store",
           signal: controller.signal,
         });
@@ -106,7 +113,8 @@
         const data = await response.json();
         if (activeRequest !== controller) return;
         if (data.server !== server || data.currency !== CURRENCIES[server].name ||
-            data.date !== today() || typeof data.checkedAt !== "string" ||
+            typeof data.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(data.date) ||
+            typeof data.checkedAt !== "string" ||
             !Number.isFinite(Date.parse(data.checkedAt)) || !Array.isArray(data.quotes)) {
           throw new Error("Invalid quote response");
         }
@@ -129,6 +137,7 @@
         if (activeRequest === controller) {
           activeRequest = null;
           retry.disabled = false;
+          if (manualRefresh) manualRefresh.disabled = false;
           nextRefresh = Date.now() + REFRESH_INTERVAL;
         }
       }
@@ -140,7 +149,8 @@
       if (Date.now() >= nextRefresh || (previous && previous.date !== today())) void refresh();
     }
 
-    retry.addEventListener("click", () => { void refresh(); });
+    retry.addEventListener("click", () => { void refresh(true); });
+    manualRefresh?.addEventListener("click", () => { void refresh(true); });
     document.addEventListener("visibilitychange", refreshWhenDue);
     window.addEventListener("online", () => {
       if (selectedServer && !activeRequest) void refresh();
@@ -155,6 +165,12 @@
         title.textContent = "今日" + currency.name + "比例";
         source.href = "https://www.hk1686.com/wares/?gameId=" + currency.gameId + "&goodsTypeId=51";
         void refresh();
+      },
+      getLatestSnapshot(server = selectedServer) {
+        return snapshots.get(server) || null;
+      },
+      forceRefresh() {
+        if (selectedServer) void refresh(true);
       },
     };
   }

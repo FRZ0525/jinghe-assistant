@@ -1,8 +1,3 @@
 .env
-.env.*
-!.env.example
 data/
-*.sqlite
-*.sqlite-journal
-*.db
 node_modules/

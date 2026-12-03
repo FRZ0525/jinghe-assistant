@@ -6,6 +6,8 @@ const PAGE_SIZE = 100;
 const MAX_PAGES = 100;
 const CACHE_MS = 60 * 60 * 1000;
 const STALE_RETRY_MS = 30 * 1000;
+const FORCE_COOLDOWN_MS = 60 * 1000;
+const PAGE_CONCURRENCY = 4;
 const SHANGHAI_DATE = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Shanghai",
   year: "numeric",
@@ -89,12 +91,21 @@ async function loadPage(fetch, market, page, signal) {
 
 async function loadQuotes(fetch, now, server, market) {
   const signal = AbortSignal.timeout(12_000);
-  const allListings = [];
-  let pages = 1;
-  for (let page = 1; page <= pages; page += 1) {
-    const result = await loadPage(fetch, market, page, signal);
-    allListings.push(...result.list);
-    pages = Math.max(pages, result.pages);
+  const first = await loadPage(fetch, market, 1, signal);
+  const allListings = [...first.list];
+  let pages = Math.max(1, first.pages);
+  if (pages > 1) {
+    let nextPage = 2;
+    const workerCount = Math.min(PAGE_CONCURRENCY, pages - 1);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextPage <= pages) {
+        const page = nextPage;
+        nextPage += 1;
+        const result = await loadPage(fetch, market, page, signal);
+        allListings.push(...result.list);
+        pages = Math.max(pages, result.pages);
+      }
+    }));
   }
 
   const checkedAt = now();
@@ -113,18 +124,19 @@ async function loadQuotes(fetch, now, server, market) {
   return { server, currency: market.currency, date, checkedAt: new Date(checkedAt).toISOString(), stale: false, quotes };
 }
 
-function createMarketQuotes({ fetch = globalThis.fetch, now = Date.now, ttlMs = CACHE_MS } = {}) {
+function createMarketQuotes({ fetch = globalThis.fetch, now = Date.now, ttlMs = CACHE_MS, onSnapshot } = {}) {
   const caches = new Map();
 
-  return async function getMarketQuotes(server) {
+  return async function getMarketQuotes(server, { force = false } = {}) {
     const market = MARKETS.get(server);
     if (!market) throw new RangeError("没有这个游戏服");
     if (!caches.has(server)) {
-      caches.set(server, { success: null, expiresAt: 0, retryAt: 0, pending: null });
+      caches.set(server, { success: null, expiresAt: 0, retryAt: 0, lastFetchedAt: 0, pending: null });
     }
     const cache = caches.get(server);
     const requestedAt = now();
-    if (cache.success?.date === beijingDate(requestedAt)) {
+    const forceAllowed = force && requestedAt >= cache.lastFetchedAt + FORCE_COOLDOWN_MS;
+    if (!forceAllowed && cache.success?.date === beijingDate(requestedAt)) {
       if (requestedAt < cache.expiresAt) return cache.success;
       if (requestedAt < cache.retryAt) return { ...cache.success, stale: true };
     }
@@ -134,11 +146,20 @@ function createMarketQuotes({ fetch = globalThis.fetch, now = Date.now, ttlMs = 
       try {
         const result = await loadQuotes(fetch, now, server, market);
         cache.success = result;
-        cache.expiresAt = Date.parse(result.checkedAt) + ttlMs;
+        cache.lastFetchedAt = Date.parse(result.checkedAt);
+        cache.expiresAt = cache.lastFetchedAt + ttlMs;
         cache.retryAt = 0;
+        if (typeof onSnapshot === "function") {
+          try {
+            await onSnapshot(result);
+          } catch {
+            // Snapshot persistence failure should not fail quote responses.
+          }
+        }
         return result;
       } catch {
         const failedAt = now();
+        cache.lastFetchedAt = failedAt;
         if (cache.success?.date === beijingDate(failedAt)) {
           cache.retryAt = failedAt + STALE_RETRY_MS;
           return { ...cache.success, stale: true };

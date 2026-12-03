@@ -5,7 +5,10 @@
     "上次登录", "已有角色", "角色列表", "角色名", "角色名称", "角色信息", "进入游戏", "统计", "排序",
     "团本", "团本总奖励次数", "挑战统计", "总计", "已达上限", "未达上限"]);
   const TARGETS_KEY = "jinghe-assistant-roster-targets-v1";
+  const BASIS_KEY = "jinghe-assistant-count-basis-v1";
   const CONFIDENT_NAME_SCORE = 78;
+  const IMAGE_EXTENSION = /\.(?:png|jpe?g|webp|heic|heif)$/i;
+  const RECENT_LOGIN_LINE = /最近登录\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}/u;
   const rowTypes = {
     account: { label: "新增账号", fields: [["name", "账号"]] },
     role: { label: "角色资料", fields: [["character", "角色"], ["level", "等级"], ["power", "战力"], ["zone", "区服"]] },
@@ -19,6 +22,25 @@
       .replace(/([\p{Script=Han}])\s+(?=[\p{Script=Han}])/gu, "$1")
       .replace(/^[◆◇♦◈●•*#\s]+/u, "")
       .trim();
+  }
+
+  function isClipboardImage(file) {
+    const type = file?.type.toLowerCase() || "";
+    return type.startsWith("image/") ||
+      ((!type || /^(?:application|binary)\/octet-stream$/.test(type)) && IMAGE_EXTENSION.test(file?.name || ""));
+  }
+
+  function screenshotErrorMessage(error) {
+    if (error?.code === "OCR_IMAGE_DECODE" || /无法读取截图/.test(error?.message || "")) {
+      return "图片无法读取。请把截图保存为 PNG 或 JPG 后重试。";
+    }
+    if (error?.code === "OCR_TIMEOUT" || /识别超时/.test(error?.message || "")) {
+      return "识别超时。请保持页面在前台，再识别这张图。";
+    }
+    if (error?.code === "OCR_RUNTIME" || /识别组件/.test(error?.message || "")) {
+      return "识别组件加载失败。请刷新页面后重试。";
+    }
+    return "处理图片时出错。请重新上传后重试。";
   }
 
   function lines(text) {
@@ -58,10 +80,67 @@
       const named = raw.match(/^\s*(?:登录|游戏)?账号\s*[:：]\s*(.+)$/u);
       const value = (named?.[1] ?? line).split(/(?:密码|验证码|登录时间|最近登录)\s*[:：]/u)[0].trim();
       const numberedUser = value.normalize("NFKC").replace(/\s/g, "");
-      if (/^用户\d{7,20}$/u.test(numberedUser)) accounts.push(numberedUser);
+      const platformAccount = numberedUser.match(/^[【】\[\]「」丨|]*(用户\d{7,20})$/u);
+      if (platformAccount) accounts.push(platformAccount[1]);
       else if (named && candidate(value) && !/\d{7,}|[*✱✳×·•]/u.test(value)) accounts.push(value);
     }
     return unique(accounts);
+  }
+
+  function compactAccountText(value) {
+    return cleanName(value.normalize("NFKC")).replace(/\s/g, "");
+  }
+
+  function mobileMaskedAccount(raw) {
+    const value = compactAccountText(raw).replace(/最近$/u, "");
+    const [standard] = screenshotAccounts(value);
+    if (standard) return standard;
+    const nickname = value.match(/^([\p{L}\p{N}]{1,16})([*✱✳×·•"“”]{1,10})([\p{L}\p{N}]{1,16})$/u);
+    if (!nickname || !/\p{Script=Han}/u.test(nickname[1] + nickname[3])) return "";
+    // Tesseract can combine two closely set asterisks into a double quote.
+    const mask = nickname[2].replace(/["“”]/g, "**").replace(/[✱✳×·•]/gu, "*");
+    return nickname[1] + mask + nickname[3];
+  }
+
+  function mobileProfileName(text) {
+    const candidates = lines(text).map(compactAccountText).filter(Boolean);
+    const lastLogin = candidates.findIndex((line) => RECENT_LOGIN_LINE.test(line));
+    const name = candidates[lastLogin - 1] || "";
+    return candidate(name) && /^[\p{L}\p{N}_·-]+$/u.test(name) && !/\d{7,}/.test(name) ? name : "";
+  }
+
+  async function readWideAccountScreenshot(file, progress) {
+    const title = { x: 0.445, y: 0.13, width: 0.16, height: 0.115, psm: 7 };
+    const context = { x: 0.345, y: 0.245, width: 0.248, height: 0.52, scale: 1.5, psm: 6 };
+    const rowVariants = [0.349, 0.517, 0.687].map((y) => {
+      const row = { x: 0.358, y, width: 0.112, height: 0.062, psm: 7, scale: 1.5 };
+      return [
+        row,
+        { ...row, width: 0.132, height: 0.066, darkText: true, threshold: 145 },
+        { ...row, darkText: true, threshold: 108 },
+      ];
+    });
+    const scans = await root.JingheOCR.recognize(file, progress, { regions: [title, context, ...rowVariants.flat()] });
+    const [heading, surrounding] = scans;
+    const recentLogin = lines(surrounding.text).some((line) => RECENT_LOGIN_LINE.test(compactAccountText(line)));
+    if (!recentLogin) return [];
+    if (compactAccountText(heading.text) === "用户中心") {
+      const displayName = mobileProfileName(surrounding.text);
+      return displayName ? [{ name: displayName, regions: [context], profileOnly: true }] : [];
+    }
+    const accounts = [];
+    for (const variants of rowVariants) {
+      const readings = scans.filter(({ region }) => variants.includes(region)).map(({ text, region }) => (
+        { name: mobileMaskedAccount(text), region, literal: !/["“”]/u.test(text) }
+      )).filter(({ name }) => name);
+      const best = readings.find(({ name }) => readings.filter((item) => item.name === name).length > 1)
+        ?? readings.find(({ literal }) => literal) ?? readings[0];
+      if (best && !accounts.some(({ name }) => key(name) === key(best.name))) {
+        const inferredMask = !readings.some(({ name, literal }) => literal && name === best.name);
+        accounts.push({ name: best.name, regions: [best.region], inferredMask });
+      }
+    }
+    return accounts;
   }
 
   function serverCards(text) {
@@ -181,7 +260,7 @@
     return [...entries.values()];
   }
 
-  async function readScreenshot(file, selectedKind, progress, catalog, includeQuotas) {
+  async function readScreenshot(file, selectedKind, progress, catalog, includeQuotas, thumbnail) {
     if (selectedKind === "roles") {
       return { roles: await root.JingheRosterLayout.readRoles(file, progress, { review: true }) };
     }
@@ -189,9 +268,21 @@
       return root.JingheRosterLayout.readChallenges(file, progress, { catalog, includeQuotas, review: true });
     }
     if (selectedKind === "account") {
+      if (typeof thumbnail?.decode === "function") {
+        await thumbnail.decode().catch(() => {});
+      }
+      let fallbackProgress = progress;
+      if (thumbnail?.naturalHeight > 0 && thumbnail.naturalWidth / thumbnail.naturalHeight >= 1.85) {
+        const accounts = await readWideAccountScreenshot(file, (ratio) => progress(ratio * 0.82));
+        if (accounts.length) {
+          progress(1);
+          return { accounts };
+        }
+        fallbackProgress = (ratio) => progress(0.82 + ratio * 0.18);
+      }
       const list = { x: 0.395, y: 0.278, width: 0.245, height: 0.32, psm: 6 };
       const fullImage = { x: 0, y: 0, width: 1, height: 1, psm: 11 };
-      const scans = await root.JingheOCR.recognize(file, progress, { regions: [list, fullImage] });
+      const scans = await root.JingheOCR.recognize(file, fallbackProgress, { regions: [list, fullImage] });
       let accounts = [];
       // Prefer the most complete pass without adding alternate readings of the same row.
       for (const { text, region } of scans) {
@@ -244,8 +335,9 @@
       ["raid", result.namedRaids ?? result.names?.map((raid) => ({ raid }))],
       ["count", result.counts], ["quota", result.quotas],
     ];
-    return groups.flatMap(([type, values]) => (values ?? []).map(({ regions, nameConfidence, ...value }) => ({
-      type, raw: value, value: { ...value }, regions: regions ?? [], nameConfidence, included: true, confirmed: new Set(),
+    return groups.flatMap(([type, values]) => (values ?? []).map(({ regions, nameConfidence, profileOnly, inferredMask, ...value }) => ({
+      type, raw: value, value: { ...value }, regions: regions ?? [], nameConfidence,
+      included: !profileOnly, profileOnly, inferredMask, confirmed: new Set(),
     })));
   }
 
@@ -300,6 +392,7 @@
     const batchKind = get("roster-image-kind");
     const typeOptions = Array.from(batchKind.options).filter((option) => option.value);
     const recognize = get("recognize-roster");
+    const recognizeAi = get("recognize-roster-ai");
     const pasteImage = get("roster-paste-image");
     const queueStatus = get("roster-image-queue");
     const clearImages = get("roster-clear-images");
@@ -327,6 +420,77 @@
     let reviewRows = [];
     let reviewedBase;
     let defaultZoneEdited = false;
+    let visionStatus = { enabled: false, authenticated: false };
+
+    async function refreshVisionStatus() {
+      try {
+        const response = await fetch("/api/vision/status", { credentials: "same-origin", cache: "no-store" });
+        if (!response.ok) return;
+        const data = await response.json();
+        visionStatus = {
+          enabled: data?.enabled === true,
+          authenticated: data?.authenticated === true,
+        };
+      } catch {
+        visionStatus = { enabled: false, authenticated: false };
+      }
+      if (recognizeAi) recognizeAi.hidden = !visionStatus.enabled;
+    }
+
+    async function compressImageForVision(file) {
+      const MAX_EDGE = 1600;
+      let source;
+      let width;
+      let height;
+      let close = () => {};
+      if (typeof window.createImageBitmap === "function") {
+        try {
+          const bitmap = await window.createImageBitmap(file);
+          source = bitmap;
+          width = bitmap.width;
+          height = bitmap.height;
+          close = () => bitmap.close();
+        } catch {
+          // Fall back to Image element.
+        }
+      }
+      if (!source) {
+        const url = URL.createObjectURL(file);
+        try {
+          const img = await new Promise((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error("图片解码失败"));
+            el.src = url;
+          });
+          source = img;
+          width = img.naturalWidth;
+          height = img.naturalHeight;
+          close = () => URL.revokeObjectURL(url);
+        } catch (error) {
+          URL.revokeObjectURL(url);
+          throw error;
+        }
+      }
+      try {
+        const scale = Math.min(1, MAX_EDGE / Math.max(width, height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("无法压缩截图");
+        ctx.imageSmoothingQuality = "high";
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+        canvas.width = 0;
+        canvas.height = 0;
+        return dataUrl;
+      } finally {
+        close();
+      }
+    }
 
     function message(text) {
       status.textContent = text;
@@ -343,6 +507,7 @@
       clearImages.disabled = locked;
       pasteImage.disabled = locked;
       recognize.disabled = empty || locked;
+      if (recognizeAi) recognizeAi.disabled = empty || locked;
       chooseImages.disabled = locked;
       chooser.disabled = locked;
       batchKindField.hidden = imageQueue.length < 2;
@@ -400,7 +565,7 @@
         });
         remove.addEventListener("click", () => {
           const index = imageQueue.indexOf(entry);
-          URL.revokeObjectURL(url);
+          URL.revokeObjectURL(entry.url);
           imageQueue.splice(index, 1);
           card.remove();
           renderImageQueue();
@@ -701,7 +866,7 @@
         };
         progress(0);
         try {
-          const names = await root.JingheRosterLayout.readRoleNames(entry.file, progress, regions);
+          const names = await root.JingheRosterLayout.readRoleNames(entry.ocrFile ?? entry.file, progress, regions);
           if (!dialog.open || run !== session) break;
           for (const row of entry.rows) {
             const alternate = names.get(row.regions[0]?.id);
@@ -858,6 +1023,8 @@
       const source = action("图 " + number, () => showEvidence(item, source));
       source.setAttribute("aria-label", "查看图 " + number + " 中的" + rowTypes[row.type].label + " · " + raw);
       sourceCell.append(element("strong", rowTypes[row.type].label), element("span", raw), source);
+      if (row.profileOnly) sourceCell.append(element("small", "用户中心显示名，核对后勾选。", "roster-review-issue"));
+    else if (row.inferredMask) sourceCell.append(element("small", "掩码星号请对照原图。", "roster-review-issue"));
       for (const [field, label] of rowTypes[row.type].fields) {
         const fieldLabel = element("label", "", "roster-review-field");
         fieldLabel.append(element("span", label));
@@ -1112,6 +1279,30 @@
       reviewedBase = JSON.stringify(getServer());
     }
 
+    function openDialogWithImages(images) {
+      if (!images.length) return;
+      if (!dialog.open) get("open-roster-import").click();
+      addImages(images);
+    }
+
+    function readSavedBasis() {
+      try {
+        const value = localStorage.getItem(BASIS_KEY);
+        return value === "remaining" || value === "used" ? value : "";
+      } catch {
+        return "";
+      }
+    }
+
+    function saveBasis(value) {
+      if (value !== "remaining" && value !== "used") return;
+      try {
+        localStorage.setItem(BASIS_KEY, value);
+      } catch {
+        // Ignore storage restrictions.
+      }
+    }
+
     get("open-roster-import").addEventListener("click", () => {
       refreshDay();
       session += 1;
@@ -1132,12 +1323,13 @@
       quotaText.value = "";
       quotaField.hidden = server.serverId !== "regular";
       quotaText.disabled = quotaField.hidden;
-      countBasis.value = "";
+      countBasis.value = readSavedBasis();
       get("roster-manual").open = false;
       resetImages();
       refreshTargets(true);
       invalidate();
       message("");
+      void refreshVisionStatus();
       dialog.showModal();
     });
     closeButton.addEventListener("click", () => { if (!saving) dialog.close(); });
@@ -1169,26 +1361,73 @@
       renderReview();
       invalidate();
     });
+    function extractImages(dataTransfer) {
+      if (!dataTransfer) return [];
+      const files = Array.from(dataTransfer.files || []).filter(isClipboardImage);
+      if (files.length) return files;
+      const items = [];
+      for (const item of Array.from(dataTransfer.items || [])) {
+        if (item.kind !== "file") continue;
+        const image = item.getAsFile();
+        if (isClipboardImage(image)) items.push(image);
+      }
+      return items;
+    }
+
     dialog.addEventListener("paste", (event) => {
       const data = event.clipboardData;
       if (!data || !dialog.open || busy || saving) return;
-
-      const images = Array.from(data.files).filter((file) => file.type.startsWith("image/"));
-      if (!images.length) {
-        for (const item of Array.from(data.items)) {
-          if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
-          const image = item.getAsFile();
-          if (image) images.push(image);
-        }
-      }
+      const images = extractImages(data);
       if (!images.length) return;
       event.preventDefault();
       addImages(images);
     });
+
+    document.addEventListener("paste", (event) => {
+      if (dialog.open || busy || saving || document.querySelector("dialog[open]")) return;
+      const active = document.activeElement;
+      if (active && (active.matches("input, textarea, [contenteditable]") || active.isContentEditable)) return;
+      const images = extractImages(event.clipboardData);
+      if (!images.length) return;
+      event.preventDefault();
+      openDialogWithImages(images);
+    });
+
+    const dropOverlay = get("global-drop-overlay");
+    let dragDepth = 0;
+    const hasImageDrag = (event) => {
+      const types = event.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes("Files"));
+    };
+    window.addEventListener("dragenter", (event) => {
+      if (!hasImageDrag(event)) return;
+      event.preventDefault();
+      dragDepth += 1;
+      if (dropOverlay && !document.querySelector("dialog[open]")) dropOverlay.hidden = false;
+    });
+    window.addEventListener("dragover", (event) => {
+      if (!hasImageDrag(event)) return;
+      event.preventDefault();
+    });
+    window.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0 && dropOverlay) dropOverlay.hidden = true;
+    });
+    window.addEventListener("drop", (event) => {
+      dragDepth = 0;
+      if (dropOverlay) dropOverlay.hidden = true;
+      if (busy || saving) return;
+      const images = extractImages(event.dataTransfer);
+      if (!images.length) return;
+      event.preventDefault();
+      openDialogWithImages(images);
+    });
     pasteImage.addEventListener("click", async () => {
       if (busy || saving || readingClipboard) return;
       if (!navigator.clipboard?.read) {
-        message("此浏览器暂不支持按钮粘贴。可以在弹窗内用 Ctrl+V 或 ⌘V，也可以上传截图。");
+        message(window.isSecureContext
+          ? "此浏览器暂不支持按钮粘贴。可以直接上传截图。"
+          : "当前连接无法使用按钮粘贴。可以直接上传截图。");
         return;
       }
       const currentSession = session;
@@ -1230,6 +1469,7 @@
     });
 
     countBasis.addEventListener("change", () => {
+      saveBasis(countBasis.value);
       updateReview();
       invalidate();
     });
@@ -1300,9 +1540,12 @@
       const run = session;
       let found = 0;
       let failed = 0;
+      let oriented = 0;
+      const issues = [];
       try {
         for (const [index, entry] of files.entries()) {
           if (!dialog.open || run !== session) break;
+          const label = "第 " + (imageQueue.indexOf(entry) + 1) + " 张";
           const progress = (fraction) => {
             if (dialog.open && run === session) {
               message("识别第 " + (index + 1) + "/" + files.length + " 张 · " + Math.round(fraction * 100) + "%");
@@ -1311,23 +1554,115 @@
           progress(0);
           try {
             const target = getServer();
-            const result = await readScreenshot(entry.file, entry.select.value, progress, tracker.getRaidCatalog(target), target.serverId === "regular");
+            const kind = entry.select.value;
+            const input = entry.ocrFile ?? entry.file;
+            const image = await root.JingheRosterLayout.orientScreenshot(input, kind, (ratio) => progress(ratio * 0.18));
+            if (!dialog.open || run !== session) break;
+            if (image !== input) {
+              const url = URL.createObjectURL(image);
+              URL.revokeObjectURL(entry.url);
+              entry.url = url;
+              entry.ocrFile = image;
+              entry.thumbnail.src = url;
+              oriented += 1;
+            }
+            const result = await readScreenshot(image, kind, (ratio) => progress(0.18 + ratio * 0.82),
+              tracker.getRaidCatalog(target), target.serverId === "regular", entry.thumbnail);
             if (!dialog.open || run !== session) break;
             entry.rows = recognizedRows(result);
             entry.scanned = entry.rows.length > 0;
             found += entry.rows.length;
+            if (!entry.scanned) {
+              const kind = entry.select.selectedOptions[0].textContent.trim();
+              issues.push(label + "按「" + kind + "」没有读到可录入的内容。请核对截图类型、方向和画面是否完整。");
+            }
           } catch (error) {
             failed += 1;
+            issues.push(label + screenshotErrorMessage(error));
             console.warn("截图识别失败", error);
           }
         }
         const rescanFailures = dialog.open && run === session ? await rescanNames(files, run) : 0;
         if (dialog.open && run === session) {
-          const failure = failed ? "有 " + failed + " 张未能识别。" : "";
           const retry = rescanFailures ? "有 " + rescanFailures + " 张姓名复扫未完成，已保留首次读数。" : "";
           renderReview();
-          message(found ? "已识别 " + found + " 条，请核对后预览。" + failure + retry
-            : "没有识别出可录入的信息。可以换一张更清晰的截图，或直接粘贴名单。" + failure);
+          const summary = found ? "已识别 " + found + " 条，请核对后预览。"
+            : failed === files.length ? "截图识别未完成。" : "没有识别出可录入的信息。";
+          const corrected = oriented ? "已自动调整 " + oriented + " 张截图的方向。" : "";
+          message([summary, corrected, ...issues, retry].filter(Boolean).join(" "));
+        }
+      } finally {
+        busy = false;
+        renderImageQueue();
+        previewButton.disabled = false;
+      }
+    });
+
+    recognizeAi?.addEventListener("click", async () => {
+      if (busy || saving || readingClipboard || !imageQueue.length) return;
+      await refreshVisionStatus();
+      if (!visionStatus.enabled) {
+        message("服务端未配置 AI 视觉识别接口。");
+        return;
+      }
+      if (!visionStatus.authenticated) {
+        message("请先在右上角「设备同步」登录后再使用 AI 精准识别。");
+        return;
+      }
+      const unscanned = imageQueue.filter((entry) => !entry.scanned);
+      const files = unscanned.length ? unscanned : imageQueue.slice();
+      busy = true;
+      renderImageQueue();
+      previewButton.disabled = true;
+      invalidate();
+      const run = session;
+      let found = 0;
+      let failed = 0;
+      const issues = [];
+      try {
+        for (const [index, entry] of files.entries()) {
+          if (!dialog.open || run !== session) break;
+          const label = "第 " + (imageQueue.indexOf(entry) + 1) + " 张";
+          message("AI 正在识别第 " + (index + 1) + "/" + files.length + " 张…");
+          try {
+            const target = getServer();
+            const kind = entry.select.value;
+            const imageDataUrl = await compressImageForVision(entry.ocrFile ?? entry.file);
+            if (!dialog.open || run !== session) break;
+            const response = await fetch("/api/vision/recognize", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              credentials: "same-origin",
+              body: JSON.stringify({
+                image: imageDataUrl,
+                kind,
+                server: target.serverId,
+                raidCatalog: tracker.getRaidCatalog(target).map((item) => item.name),
+              }),
+            });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok) {
+              throw new Error(typeof payload?.error === "string" ? payload.error : "AI 识别请求失败");
+            }
+            if (!dialog.open || run !== session) break;
+            const rows = recognizedRows(payload).map((row) => ({ ...row, nameConfidence: 95 }));
+            entry.rows = rows;
+            entry.scanned = rows.length > 0;
+            found += rows.length;
+            if (!entry.scanned) {
+              const kindName = entry.select.selectedOptions[0].textContent.trim();
+              issues.push(label + "按「" + kindName + "」未提取到有效条目，请检查截图类型。");
+            }
+          } catch (error) {
+            failed += 1;
+            issues.push(label + "：" + (error.message || "AI 识别失败"));
+          }
+        }
+        if (dialog.open && run === session) {
+          renderReview();
+          const summary = found ? "AI 已识别 " + found + " 条，请核对后预览。"
+            : failed === files.length ? "AI 识别未完成。" : "AI 未识别出可录入的信息。";
+          message([summary, ...issues].filter(Boolean).join(" "));
         }
       } finally {
         busy = false;

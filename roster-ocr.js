@@ -8,7 +8,17 @@
     ["loading language traineddata", [0.25, 0.53]],
     ["initializing api", [0.53, 0.64]],
   ]);
+  const WORKER_IDLE_MS = 60_000;
   let runtimePromise;
+  let pooledWorker = null;
+  let idleTimer = null;
+  let jobQueue = Promise.resolve();
+  let activeLogger = null;
+  let activeErrorHandler = null;
+
+  function ocrError(code, message, cause) {
+    return Object.assign(new Error(message, { cause }), { code });
+  }
 
   function loadRuntime(assetBase) {
     if (runtimePromise) return runtimePromise;
@@ -17,7 +27,7 @@
       const fail = () => {
         clearTimeout(timeout);
         script.remove();
-        reject(new Error("无法载入本地识别组件。"));
+        reject(ocrError("OCR_RUNTIME", "无法载入本地识别组件。"));
       };
       const timeout = setTimeout(fail, 20000);
       script.src = new URL("tesseract.min.js", assetBase).href;
@@ -58,7 +68,7 @@
       const image = await new Promise((resolve, reject) => {
         const element = new Image();
         element.onload = () => resolve(element);
-        element.onerror = () => reject(new Error("无法读取截图尺寸。"));
+        element.onerror = () => reject(ocrError("OCR_IMAGE_DECODE", "无法读取截图尺寸。"));
         element.src = url;
       });
       return {
@@ -92,7 +102,7 @@
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
     const context = canvas.getContext("2d", { willReadFrequently: Boolean(textTone) });
-    if (!context) throw new Error("无法裁切截图。");
+    if (!context) throw ocrError("OCR_IMAGE_DECODE", "无法裁切截图。");
     context.imageSmoothingQuality = "high";
     context.fillStyle = textTone === "light" ? "#000" : "#fff";
     context.fillRect(0, 0, canvas.width, canvas.height);
@@ -118,9 +128,30 @@
         canvas.width = 0;
         canvas.height = 0;
         if (blob) resolve(blob);
-        else reject(new Error("无法生成截图裁切区域。"));
+        else reject(ocrError("OCR_IMAGE_DECODE", "无法生成截图裁切区域。"));
       }, "image/png");
     });
+  }
+
+  async function disposeWorker() {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+    const worker = pooledWorker;
+    pooledWorker = null;
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch {
+        // Ignore worker termination errors during cleanup.
+      }
+    }
+  }
+
+  function scheduleIdleDispose() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      void disposeWorker();
+    }, WORKER_IDLE_MS);
   }
 
   async function recognize(file, progress, options = {}) {
@@ -141,54 +172,72 @@
       report(1);
       return [];
     }
-    const image = regionMode ? await openImage(file) : null;
-    try {
-      const tasks = regionMode
-        ? options.regions.map((region) => ({ region, rectangle: pixelRectangle(region, image) }))
-        : [{}];
-      const results = await recognizeTasks(file, options, image, tasks, report);
-      return regionMode ? results : results[0].text;
-    } finally {
-      image?.close();
-    }
+    const next = jobQueue.then(async () => {
+      // Decode other formats with the browser so OCR uses the same orientation and codec as the preview.
+      const needsRaster = file.type.toLowerCase() !== "image/png";
+      const image = regionMode || needsRaster ? await openImage(file) : null;
+      try {
+        const tasks = regionMode
+          ? options.regions.map((region) => ({ region, rectangle: pixelRectangle(region, image) }))
+          : [{}];
+        const results = await recognizeTasks(file, options, image, tasks, report, needsRaster);
+        return regionMode ? results : results[0].text;
+      } finally {
+        image?.close();
+      }
+    });
+    jobQueue = next.catch(() => {});
+    return next;
   }
 
-  async function recognizeTasks(file, options, image, tasks, report) {
+  async function recognizeTasks(file, options, image, tasks, report, needsRaster) {
     const assetBase = new URL("./ocr/", document.baseURI);
     const engine = await loadRuntime(assetBase);
     report(0.03);
+    clearTimeout(idleTimer);
 
     let regionIndex = 0;
-    let worker;
     let timeout;
     const workerFailure = new Promise((_, reject) => {
-      timeout = setTimeout(() => reject(new Error("本地识别超时，请重试。")), 150000);
+      timeout = setTimeout(() => reject(ocrError("OCR_TIMEOUT", "本地识别超时，请重试。")), 150000);
     });
     let rejectWorker;
     const reportedFailure = new Promise((_, reject) => { rejectWorker = reject; });
     const run = (job) => Promise.race([job, workerFailure, reportedFailure]);
-    const opening = engine.createWorker(["chi_sim", "eng"], engine.OEM.LSTM_ONLY, {
-      workerPath: new URL("worker.min.js", assetBase).href,
-      corePath: assetBase.href,
-      langPath: assetBase.href.replace(/\/$/, ""),
-      workerBlobURL: false,
-      cachePath: "jinghe-ocr-v6-best-int-v1",
-      logger({ status, progress: value }) {
-        if (!Number.isFinite(value)) return;
-        if (status === "recognizing text") {
-          report(0.65 + 0.34 * (regionIndex + value) / tasks.length);
-          return;
-        }
-        const range = stages.get(status);
-        if (range) report(range[0] + (range[1] - range[0]) * value);
-      },
-      errorHandler(error) {
-        rejectWorker(error instanceof Error ? error : new Error(String(error)));
-      },
-    });
+    activeLogger = ({ status, progress: value }) => {
+      if (!Number.isFinite(value)) return;
+      if (status === "recognizing text") {
+        report(0.65 + 0.34 * (regionIndex + value) / tasks.length);
+        return;
+      }
+      const range = stages.get(status);
+      if (range) report(range[0] + (range[1] - range[0]) * value);
+    };
+    activeErrorHandler = (error) => {
+      rejectWorker(error instanceof Error ? error : new Error(String(error)));
+    };
 
+    const hadWorker = Boolean(pooledWorker);
+    let opening = null;
+    if (!pooledWorker) {
+      opening = engine.createWorker(["chi_sim", "eng"], engine.OEM.LSTM_ONLY, {
+        workerPath: new URL("worker.min.js", assetBase).href,
+        corePath: assetBase.href,
+        langPath: assetBase.href.replace(/\/$/, ""),
+        workerBlobURL: false,
+        cachePath: "jinghe-ocr-v6-best-int-v1",
+        logger: (message) => activeLogger?.(message),
+        errorHandler: (error) => activeErrorHandler?.(error),
+      });
+    }
+
+    let worker = pooledWorker;
+    let succeeded = false;
     try {
-      worker = await run(opening);
+      if (!worker) {
+        worker = await run(opening);
+        pooledWorker = worker;
+      }
       report(0.65);
       const results = [];
       for (const { region, rectangle } of tasks) {
@@ -197,27 +246,42 @@
         await run(worker.setParameters({ tessedit_pageseg_mode: mode, tessedit_char_whitelist: whitelist }));
         const scale = Number.isFinite(region?.scale) ? Math.min(3, Math.max(1, region.scale)) : 1;
         const textTone = region?.lightText ? "light" : region?.darkText ? "dark" : "";
-        const shouldCrop = rectangle && (scale > 1 || textTone);
-        const recognitionImage = shouldCrop
-          ? await run(cropForRecognition(image, rectangle, scale, textTone, region.threshold))
-          : file;
-        const recognitionOptions = rectangle && !shouldCrop ? { rectangle } : {};
+        const shouldCrop = rectangle && (scale > 1 || textTone || needsRaster);
+        let recognitionImage = file;
+        let recognitionOptions = {};
+        if (shouldCrop) {
+          recognitionImage = await run(cropForRecognition(image, rectangle, scale, textTone, region.threshold));
+        } else if (rectangle) {
+          recognitionOptions = { rectangle };
+        } else if (needsRaster) {
+          const { width, height } = image;
+          const downscale = Math.min(1, 2560 / Math.max(width, height));
+          recognitionImage = await run(cropForRecognition(image, { left: 0, top: 0, width, height }, downscale, ""));
+        }
         const { data } = await run(worker.recognize(recognitionImage, recognitionOptions));
-        results.push({ text: data.text, confidence: data.confidence, region });
+        const result = { text: data.text, confidence: data.confidence, region };
+        results.push(result);
         regionIndex += 1;
         report(0.65 + 0.34 * regionIndex / tasks.length);
+        if (options.stopWhen?.(result)) break;
       }
+      succeeded = true;
       report(1);
       return results;
     } catch (error) {
+      if (!hadWorker && !worker && !error?.code) throw ocrError("OCR_RUNTIME", "本地识别组件启动失败。", error);
       throw error instanceof Error ? error : new Error(String(error));
     } finally {
       clearTimeout(timeout);
-      if (worker) {
-        await worker.terminate();
+      activeLogger = null;
+      activeErrorHandler = null;
+      if (succeeded && pooledWorker) {
+        scheduleIdleDispose();
       } else {
-        // A worker may finish opening after the timeout.
-        opening.then((lateWorker) => lateWorker.terminate(), () => {}).catch(() => {});
+        await disposeWorker();
+        if (opening) {
+          opening.then((lateWorker) => lateWorker.terminate(), () => {}).catch(() => {});
+        }
       }
     }
   }

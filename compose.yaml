@@ -8,6 +8,16 @@ services:
       JINGHE_ORIGIN: https://${JINGHE_DOMAIN:?Set JINGHE_DOMAIN in .env}
       JINGHE_SYNC_PASSWORD: ${JINGHE_SYNC_PASSWORD:-}
       JINGHE_TRUST_PROXY: "1"
+      JINGHE_VISION_BASE_URL: ${JINGHE_VISION_BASE_URL:-}
+      JINGHE_VISION_API_KEY: ${JINGHE_VISION_API_KEY:-}
+      JINGHE_VISION_MODEL: ${JINGHE_VISION_MODEL:-}
+      JINGHE_VISION_TIMEOUT_MS: ${JINGHE_VISION_TIMEOUT_MS:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8765/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     volumes:
       - records:/data
 

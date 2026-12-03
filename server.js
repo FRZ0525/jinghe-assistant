@@ -2,20 +2,23 @@
 
 const { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } = require("node:crypto");
 const { mkdirSync } = require("node:fs");
-const { readFile } = require("node:fs/promises");
+const { readFile, stat } = require("node:fs/promises");
 const { createServer } = require("node:http");
 const { isIP } = require("node:net");
 const { dirname, join, resolve } = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { promisify } = require("node:util");
 const { createMarketQuotes, MarketQuotesUnavailable } = require("./market-quotes");
+const { createVisionOcr, VisionOcrError } = require("./vision-ocr");
 const Tracker = require("./tracker");
 
 const SESSION_SECONDS = 30 * 24 * 60 * 60;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_ATTEMPTS = 8;
+const VISION_ATTEMPTS = 20;
 const LOGIN_BUCKETS = 4096;
 const MAX_STATE_BYTES = Tracker.BACKUP_LIMIT;
+const MAX_VISION_BYTES = 4 * 1024 * 1024;
 const MAX_CREDENTIAL_BYTES = 16 * 1024;
 const MAX_PASSWORD_BYTES = 1024;
 const VERIFIER_BYTES = 32;
@@ -29,6 +32,7 @@ const STATIC_FILES = new Map([
   ["/styles.css", "styles.css"],
   ["/tracker.js", "tracker.js"],
   ["/app.js", "app.js"],
+  ["/features.js", "features.js"],
   ["/recovery.js", "recovery.js"],
   ["/market-client.js", "market-client.js"],
   ["/sync-client.js", "sync-client.js"],
@@ -36,6 +40,8 @@ const STATIC_FILES = new Map([
   ["/roster-layout.js", "roster-layout.js"],
   ["/roster-import.js", "roster-import.js"],
   ["/roster-ocr.js", "roster-ocr.js"],
+  ["/manifest.webmanifest", "manifest.webmanifest"],
+  ["/sw.js", "sw.js"],
   ["/assets/app-icon.png", "assets/app-icon.png"],
   ["/assets/crystal-fox.webp", "assets/crystal-fox.webp"],
   ["/assets/fonts/fonts.css", "assets/fonts/fonts.css"],
@@ -56,14 +62,12 @@ const STATIC_FILES = new Map([
   ["/ocr/LICENSE-core.txt", "ocr/LICENSE-core.txt"],
   ["/ocr/LICENSE-tessdata.txt", "ocr/LICENSE-tessdata.txt"],
   ["/ocr/SOURCES.md", "ocr/SOURCES.md"],
-  ["/coa-scene.webp", "coa-scene.webp"],
-  ["/coa-inventor.webp", "coa-inventor.webp"],
-  ["/coa-frost.webp", "coa-frost.webp"],
 ]);
 const TYPES = {
   html: "text/html; charset=utf-8",
   css: "text/css; charset=utf-8",
   js: "text/javascript; charset=utf-8",
+  webmanifest: "application/manifest+json; charset=utf-8",
   png: "image/png",
   webp: "image/webp",
   woff2: "font/woff2",
@@ -78,7 +82,25 @@ const API_METHODS = new Map([
   ["/api/sync/password", ["POST"]],
   ["/api/sync/logout", ["POST"]],
   ["/api/sync/state", ["GET", "PUT"]],
+  ["/api/sync/history", ["GET"]],
+  ["/api/sync/events", ["GET"]],
 ]);
+const MAX_SSE_CLIENTS = 32;
+const SYNC_HISTORY_LIMIT = 30;
+const MARKET_HISTORY_DAYS = 90;
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self' blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' blob: data:",
+  "connect-src 'self'",
+  "font-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -219,6 +241,19 @@ function openDatabase(dbPath) {
         salt BLOB NOT NULL,
         verifier BLOB NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS sync_history (
+        revision INTEGER PRIMARY KEY,
+        saved_at INTEGER NOT NULL,
+        data TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS market_history (
+        server TEXT NOT NULL,
+        date TEXT NOT NULL,
+        per_yuan REAL NOT NULL,
+        updated_at TEXT NOT NULL,
+        checked_at TEXT NOT NULL,
+        PRIMARY KEY (server, date)
+      ) STRICT;
     `);
     return db;
   } catch (error) {
@@ -231,11 +266,32 @@ function publicState(row) {
   return { revision: row.revision, data: row.data === null ? null : JSON.parse(row.data) };
 }
 
+function isPrivateOrLoopback(ip) {
+  const normalized = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+  if (isIP(normalized) === 4) {
+    const parts = normalized.split(".").map(Number);
+    const [a, b] = parts;
+    return a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168);
+  }
+  const lower = normalized.toLowerCase();
+  return lower === "::1" || lower === "::" ||
+    lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:");
+}
+
 function clientAddress(request, trustProxy) {
   const forwarded = trustProxy && request.headers["x-forwarded-for"];
-  return typeof forwarded === "string" && isIP(forwarded.trim())
-    ? forwarded.trim()
-    : request.socket.remoteAddress || "unknown";
+  if (typeof forwarded === "string") {
+    const ips = forwarded.split(",").map((part) => part.trim()).filter((part) => isIP(part) !== 0);
+    for (let index = ips.length - 1; index >= 0; index -= 1) {
+      if (!isPrivateOrLoopback(ips[index])) return ips[index];
+    }
+    if (ips.length) return ips[ips.length - 1];
+  }
+  return request.socket.remoteAddress || "unknown";
 }
 
 function sha256(value) {
@@ -278,6 +334,22 @@ function readSessionHash(request, cookieName, credentials) {
   return null;
 }
 
+const staticCache = new Map();
+
+async function loadStaticAsset(file) {
+  const fullPath = join(__dirname, file);
+  const info = await stat(fullPath);
+  const cached = staticCache.get(file);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    return cached;
+  }
+  const content = await readFile(fullPath);
+  const etag = '"' + createHash("sha1").update(content).digest("base64url").slice(0, 16) + '"';
+  const entry = { mtimeMs: info.mtimeMs, size: info.size, content, etag };
+  staticCache.set(file, entry);
+  return entry;
+}
+
 async function serveStatic(request, response, path) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     response.writeHead(405, { Allow: "GET, HEAD" }).end();
@@ -289,16 +361,27 @@ async function serveStatic(request, response, path) {
     return;
   }
   try {
-    const content = await readFile(join(__dirname, file));
-    const versionedFont = file.endsWith(".woff2") && /\?v=[a-f0-9]{12}$/.test(request.url);
-    response.writeHead(200, {
+    const asset = await loadStaticAsset(file);
+    const versionedAsset = /\?v=[a-f0-9]{12}$/.test(request.url) && /\.(?:woff2|css|js|webp|png)$/.test(file);
+    const immutableOcr = file.startsWith("ocr/") && /\.(?:js|gz)$/.test(file);
+    const cacheControl = versionedAsset || immutableOcr ? "public, max-age=31536000, immutable" : "no-cache";
+    const headers = {
       "Content-Type": TYPES[file.split(".").at(-1)],
-      "Content-Length": content.length,
-      "Cache-Control": versionedFont ? "public, max-age=31536000, immutable" : "no-cache",
-    });
-    response.end(request.method === "HEAD" ? undefined : content);
+      "Content-Length": asset.content.length,
+      "Cache-Control": cacheControl,
+      ETag: asset.etag,
+    };
+    if (file === "index.html") headers["Content-Security-Policy"] = HTML_CSP;
+    if (request.headers["if-none-match"] === asset.etag) {
+      delete headers["Content-Length"];
+      response.writeHead(304, headers).end();
+      return;
+    }
+    response.writeHead(200, headers);
+    response.end(request.method === "HEAD" ? undefined : asset.content);
   } catch (error) {
     if (error.code === "ENOENT") {
+      staticCache.delete(file);
       response.writeHead(404).end();
       return;
     }
@@ -313,6 +396,7 @@ function createSyncServer({
   trustProxy = process.env.JINGHE_TRUST_PROXY === "1",
   onSetupRequired,
   getMarketQuotes = createMarketQuotes(),
+  visionOcr = createVisionOcr(),
 } = {}) {
   const url = configuredOrigin(origin);
   if (password !== undefined && password !== "" && !validPassword(password)) {
@@ -343,10 +427,86 @@ function createSyncServer({
     INSERT INTO sync_password (id, salt, verifier) VALUES (1, ?, ?)
     ON CONFLICT (id) DO UPDATE SET salt = excluded.salt, verifier = excluded.verifier
   `);
+  const insertHistory = db.prepare("INSERT OR REPLACE INTO sync_history (revision, saved_at, data) VALUES (?, ?, ?)");
+  const pruneHistory = db.prepare(`
+    DELETE FROM sync_history WHERE revision NOT IN (
+      SELECT revision FROM sync_history ORDER BY revision DESC LIMIT ?
+    )
+  `);
+  const listHistory = db.prepare("SELECT revision, saved_at, data FROM sync_history ORDER BY revision DESC LIMIT ?");
+  const getHistoryItem = db.prepare("SELECT revision, saved_at, data FROM sync_history WHERE revision = ?");
+  const upsertMarketHistory = db.prepare(`
+    INSERT INTO market_history (server, date, per_yuan, updated_at, checked_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (server, date) DO UPDATE SET
+      per_yuan = excluded.per_yuan,
+      updated_at = excluded.updated_at,
+      checked_at = excluded.checked_at
+  `);
+  const pruneMarketHistory = db.prepare("DELETE FROM market_history WHERE server = ? AND date < ?");
+  const getMarketHistory = db.prepare("SELECT date, per_yuan, updated_at FROM market_history WHERE server = ? ORDER BY date DESC LIMIT ?");
+  const healthQuery = db.prepare("SELECT 1");
+  const sseClients = new Set();
   const failures = new Map();
+  const visionLimits = new Map();
   const currentCredentials = () => getPassword.get() || legacyCredentials;
   const setupCode = requiresSetupCode && !currentCredentials() ? randomBytes(32).toString("base64url") : null;
   const setupCodeHash = setupCode && sha256(setupCode);
+
+  function closeSseClient(client) {
+    if (!sseClients.delete(client)) return;
+    clearInterval(client.timer);
+    if (!client.response.destroyed) client.response.end();
+  }
+
+  function closeSseClients(matchingHash = null) {
+    for (const client of Array.from(sseClients)) {
+      if (!matchingHash || client.tokenHash === matchingHash) closeSseClient(client);
+    }
+  }
+
+  function broadcastRevision(revision) {
+    const payload = `event: revision\ndata: ${JSON.stringify({ revision })}\n\n`;
+    for (const client of Array.from(sseClients)) {
+      if (client.response.destroyed) {
+        closeSseClient(client);
+        continue;
+      }
+      try {
+        client.response.write(payload);
+      } catch {
+        closeSseClient(client);
+      }
+    }
+  }
+
+  function summarizeHistoryData(serialized) {
+    try {
+      const parsed = JSON.parse(serialized);
+      return Object.fromEntries(SERVER_IDS.map((serverId) => {
+        const accounts = parsed?.servers?.[serverId]?.accounts || [];
+        const characters = accounts.reduce((sum, account) => (
+          sum + (account?.zones || []).reduce((count, zone) => count + (zone?.characters?.length || 0), 0)
+        ), 0);
+        return [serverId, { accounts: accounts.length, characters }];
+      }));
+    } catch {
+      return { regular: { accounts: 0, characters: 0 }, season: { accounts: 0, characters: 0 } };
+    }
+  }
+
+  function recordMarketSnapshot(result) {
+    const latest = result?.quotes?.[0];
+    if (!result || !SERVER_IDS.includes(result.server) || typeof result.date !== "string" || !latest) return;
+    if (!(latest.perYuan > 0 && Number.isFinite(latest.perYuan))) return;
+    try {
+      upsertMarketHistory.run(result.server, result.date, latest.perYuan, String(latest.updatedAt || ""), String(result.checkedAt || ""));
+      const cutoff = new Date(Date.parse(result.date + "T00:00:00Z") - MARKET_HISTORY_DAYS * 86_400_000).toISOString().slice(0, 10);
+      pruneMarketHistory.run(result.server, cutoff);
+    } catch {
+      // History persistence must not interrupt live quote responses.
+    }
+  }
 
   function transaction(work) {
     db.exec("BEGIN IMMEDIATE");
@@ -458,6 +618,7 @@ function createSyncServer({
       deleteAllSessions.run();
       return newSession(next);
     });
+    closeSseClients();
     resetThrottle();
     respondAuthenticated(response, token);
   }
@@ -484,7 +645,10 @@ function createSyncServer({
       return;
     }
     if (path === "/api/sync/logout") {
-      if (tokenHash) deleteSession.run(tokenHash);
+      if (tokenHash) {
+        deleteSession.run(tokenHash);
+        closeSseClients(tokenHash);
+      }
       response.setHeader("Set-Cookie", cookieHeader("", 0));
       json(response, 200, { authenticated: false });
       return;
@@ -504,8 +668,70 @@ function createSyncServer({
       await changePassword(request, response, credentials, tokenHash);
       return;
     }
+    if (path === "/api/sync/events") {
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        throw new RequestError(429, "实时同步连接数过多");
+      }
+      const { revision } = getState.get();
+      response.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      response.write(`event: revision\ndata: ${JSON.stringify({ revision })}\n\n`);
+      const client = {
+        response,
+        tokenHash,
+        timer: setInterval(() => {
+          if (response.destroyed) {
+            closeSseClient(client);
+            return;
+          }
+          try {
+            response.write(": ping\n\n");
+          } catch {
+            closeSseClient(client);
+          }
+        }, 25_000),
+      };
+      client.timer.unref();
+      sseClients.add(client);
+      request.once("close", () => closeSseClient(client));
+      response.once("close", () => closeSseClient(client));
+      return;
+    }
+    if (path === "/api/sync/history") {
+      const revisionParam = new URL(request.url, url.origin).searchParams.get("revision");
+      if (revisionParam !== null) {
+        const revision = Number(revisionParam);
+        if (!Number.isSafeInteger(revision) || revision < 0) {
+          throw new RequestError(400, "历史版本号不正确");
+        }
+        const entry = getHistoryItem.get(revision);
+        if (!entry) throw new RequestError(404, "找不到这个历史快照");
+        json(response, 200, { revision: entry.revision, savedAt: entry.saved_at, data: JSON.parse(entry.data) });
+        return;
+      }
+      const rows = listHistory.all(SYNC_HISTORY_LIMIT);
+      json(response, 200, {
+        items: rows.map((entry) => ({
+          revision: entry.revision,
+          savedAt: entry.saved_at,
+          summary: summarizeHistoryData(entry.data),
+        })),
+      });
+      return;
+    }
     if (request.method === "GET") {
-      json(response, 200, publicState(getState.get()));
+      const row = getState.get();
+      const etag = `"rev-${row.revision}"`;
+      response.setHeader("ETag", etag);
+      if (request.headers["if-none-match"] === etag) {
+        response.writeHead(304, { ETag: etag, "Cache-Control": "no-store" }).end();
+        return;
+      }
+      json(response, 200, publicState(row));
       return;
     }
 
@@ -514,11 +740,19 @@ function createSyncServer({
     if (!Number.isSafeInteger(body.revision) || body.revision < 0 || body.revision >= Number.MAX_SAFE_INTEGER) {
       throw new RequestError(400, "同步版本号不正确");
     }
-    const row = updateState.get(normalizeData(body.data), body.revision);
+    const serialized = normalizeData(body.data);
+    const row = transaction(() => {
+      const updated = updateState.get(serialized, body.revision);
+      if (!updated) return null;
+      insertHistory.run(updated.revision, Date.now(), updated.data);
+      pruneHistory.run(SYNC_HISTORY_LIMIT);
+      return updated;
+    });
     if (!row) {
       json(response, 409, publicState(getState.get()));
       return;
     }
+    broadcastRevision(row.revision);
     json(response, 200, publicState(row));
   }
 
@@ -527,22 +761,135 @@ function createSyncServer({
       response.setHeader("Allow", "GET");
       throw new RequestError(405, "行情接口不支持此请求方法");
     }
-    const server = new URL(request.url, url.origin).searchParams.get("server");
+    const params = new URL(request.url, url.origin).searchParams;
+    const server = params.get("server");
     if (!SERVER_IDS.includes(server)) throw new RequestError(400, "请选择常规服或赛季服");
+    const force = params.get("force") === "1";
     try {
-      json(response, 200, await getMarketQuotes(server));
+      const result = await getMarketQuotes(server, { force });
+      recordMarketSnapshot(result);
+      json(response, 200, result);
     } catch (error) {
       if (error instanceof MarketQuotesUnavailable) throw new RequestError(503, error.message);
       throw error;
     }
   }
 
-  const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (request, response) => {
+  async function marketHistory(request, response) {
+    if (request.method !== "GET") {
+      response.setHeader("Allow", "GET");
+      throw new RequestError(405, "行情历史接口不支持此请求方法");
+    }
+    const params = new URL(request.url, url.origin).searchParams;
+    const server = params.get("server");
+    if (!SERVER_IDS.includes(server)) throw new RequestError(400, "请选择常规服或赛季服");
+    const rawDays = Number(params.get("days") || "30");
+    const days = Number.isFinite(rawDays) ? Math.min(MARKET_HISTORY_DAYS, Math.max(1, Math.floor(rawDays))) : 30;
+    const currency = server === "season" ? "金币" : "铸纹币";
+    const rows = getMarketHistory.all(server, days).reverse();
+    json(response, 200, {
+      server,
+      currency,
+      points: rows.map((entry) => ({
+        date: entry.date,
+        perYuan: entry.per_yuan,
+        updatedAt: entry.updated_at,
+      })),
+    });
+  }
+
+  async function visionEndpoint(request, response, path) {
+    if (path === "/api/vision/status") {
+      if (request.method !== "GET") {
+        response.setHeader("Allow", "GET");
+        throw new RequestError(405, "AI 状态接口仅支持 GET");
+      }
+      const credentials = currentCredentials();
+      const tokenHash = readSessionHash(request, cookieName, credentials);
+      const authenticated = Boolean(tokenHash && getSession.get(tokenHash, Date.now()));
+      json(response, 200, { enabled: Boolean(visionOcr?.enabled), authenticated });
+      return;
+    }
+    if (path === "/api/vision/recognize") {
+      if (request.method !== "POST") {
+        response.setHeader("Allow", "POST");
+        throw new RequestError(405, "AI 识别接口仅支持 POST");
+      }
+      if (request.headers.origin !== url.origin) {
+        throw new RequestError(403, "同步请求的来源不符合站点设置");
+      }
+      const credentials = currentCredentials();
+      const tokenHash = readSessionHash(request, cookieName, credentials);
+      const authenticated = Boolean(tokenHash && getSession.get(tokenHash, Date.now()));
+      if (!authenticated) throw new RequestError(401, "请先登录同步后再使用 AI 识别");
+      if (!visionOcr?.enabled) throw new RequestError(503, "服务端尚未配置 AI 视觉识别接口");
+
+      const now = Date.now();
+      const address = clientAddress(request, trustProxy);
+      for (const [key, bucket] of visionLimits) {
+        if (bucket.until > now) break;
+        visionLimits.delete(key);
+      }
+      let bucket = visionLimits.get(address);
+      if (bucket?.count >= VISION_ATTEMPTS || (!bucket && visionLimits.size >= LOGIN_BUCKETS)) {
+        const until = bucket?.until ?? now + LOGIN_WINDOW_MS;
+        response.setHeader("Retry-After", Math.max(1, Math.ceil((until - now) / 1000)));
+        throw new RequestError(429, "AI 识别请求过于频繁，请稍后再试");
+      }
+      if (!bucket) {
+        bucket = { count: 0, until: now + LOGIN_WINDOW_MS };
+        visionLimits.set(address, bucket);
+      }
+      bucket.count += 1;
+
+      const body = await readJson(request, MAX_VISION_BYTES);
+      if (typeof body.image !== "string" || !/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(body.image)) {
+        throw new RequestError(400, "截图格式无效，请上传 PNG、JPG 或 WebP 图片");
+      }
+      if (!["roles", "raids", "servers", "account"].includes(body.kind)) {
+        throw new RequestError(400, "截图类型不正确");
+      }
+      if (!SERVER_IDS.includes(body.server)) {
+        throw new RequestError(400, "请选择常规服或赛季服");
+      }
+      const raidCatalog = Array.isArray(body.raidCatalog)
+        ? body.raidCatalog.filter((name) => typeof name === "string").slice(0, 40)
+        : [];
+      try {
+        const result = await visionOcr.recognize({
+          image: body.image,
+          kind: body.kind,
+          server: body.server,
+          raidCatalog,
+        });
+        json(response, 200, result);
+      } catch (error) {
+        if (error instanceof VisionOcrError) throw new RequestError(error.status, error.message);
+        throw error;
+      }
+      return;
+    }
+    throw new RequestError(404, "找不到识别接口");
+  }
+
+  const server = createServer({ requestTimeout: 130_000, headersTimeout: 10_000 }, async (request, response) => {
     const path = request.url.split("?", 1)[0];
     const isApi = path === "/api" || path.startsWith("/api/");
     response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    response.setHeader("X-Frame-Options", "DENY");
     try {
-      if (path === "/api/market/quotes") await marketQuotes(request, response);
+      if (path === "/api/health") {
+        if (request.method !== "GET") {
+          response.setHeader("Allow", "GET");
+          throw new RequestError(405, "健康检查仅支持 GET");
+        }
+        healthQuery.get();
+        json(response, 200, { ok: true });
+      }
+      else if (path === "/api/market/quotes") await marketQuotes(request, response);
+      else if (path === "/api/market/history") await marketHistory(request, response);
+      else if (path.startsWith("/api/vision/")) await visionEndpoint(request, response, path);
       else if (isApi) await sync(request, response, path);
       else await serveStatic(request, response, path);
     } catch (error) {
@@ -562,7 +909,10 @@ function createSyncServer({
   if (setupCode && typeof onSetupRequired === "function") {
     server.once("listening", () => onSetupRequired(url.origin + "/#setup=" + setupCode));
   }
-  server.once("close", () => db.close());
+  server.once("close", () => {
+    closeSseClients();
+    db.close();
+  });
   return server;
 }
 

@@ -12,6 +12,12 @@
   const ACCOUNT_LIMIT = 100;
   const CHARACTER_LIMIT = 1000;
   const ROSTER_NAME_LIMIT = 40;
+  const JOB_LIMIT = 20;
+  const TAG_LIMIT = 16;
+  const TAGS_MAX = 5;
+  const NOTE_LIMIT = 80;
+  const CUSTOM_TASK_LIMIT = 50;
+  const ACTIVITY_LOG_LIMIT = 60;
   const BACKUP_LIMIT = 4000000;
   const DEFAULT_ZONE_NAME = "默认区";
   const LEGACY_ZONE_ID = "zone-default";
@@ -357,8 +363,22 @@
     return null;
   }
 
+  function isCharacterArchived(character) {
+    return character?.archived === true;
+  }
+
+  function isRaidIgnored(character, raidName) {
+    const key = raidNameKey(raidName);
+    if (!key || !Array.isArray(character?.ignoredRaids)) return false;
+    return character.ignoredRaids.some((name) => raidNameKey(name) === key);
+  }
+
   function canCompleteRaid(account, raid) {
-    return Boolean(raid && !raid.doneToday && !raidClearBlockers(account, raidOwner(account, raid), raid).length);
+    const owner = raidOwner(account, raid);
+    return Boolean(
+      raid && !raid.doneToday && !isCharacterArchived(owner) &&
+      !isRaidIgnored(owner, raid.name) && !raidClearBlockers(account, owner, raid).length
+    );
   }
 
   function debitRaidClear(server, account, character, raid) {
@@ -519,6 +539,46 @@
     return profile;
   }
 
+  function normalizeCharacterMeta(value, activeRaids) {
+    const meta = {};
+    if (typeof value?.job === "string" && value.job.trim()) {
+      meta.job = value.job.trim().slice(0, JOB_LIMIT);
+    }
+    if (Array.isArray(value?.tags)) {
+      const seen = new Set();
+      const tags = [];
+      for (const entry of value.tags) {
+        if (typeof entry !== "string") continue;
+        const text = entry.trim().slice(0, TAG_LIMIT);
+        const key = text.toLocaleLowerCase();
+        if (!text || seen.has(key)) continue;
+        seen.add(key);
+        tags.push(text);
+        if (tags.length >= TAGS_MAX) break;
+      }
+      if (tags.length) meta.tags = tags;
+    }
+    if (typeof value?.note === "string" && value.note.trim()) {
+      meta.note = value.note.trim().slice(0, NOTE_LIMIT);
+    }
+    if (value?.archived === true) {
+      meta.archived = true;
+    }
+    if (Array.isArray(value?.ignoredRaids) && Array.isArray(activeRaids)) {
+      const byName = new Map(activeRaids.map((name) => [raidNameKey(name), name]));
+      const seen = new Set();
+      const ignored = [];
+      for (const entry of value.ignoredRaids) {
+        const canonical = byName.get(raidNameKey(entry));
+        if (!canonical || seen.has(canonical)) continue;
+        seen.add(canonical);
+        ignored.push(canonical);
+      }
+      if (ignored.length) meta.ignoredRaids = ignored;
+    }
+    return meta;
+  }
+
   function normalizeCharacter(source, id, index, activeRaids, maxAttempts, quotaRaids) {
     const sourceRaids = Array.isArray(source.raids) ? source.raids : [];
     const byName = new Map();
@@ -532,6 +592,7 @@
       name: normalizeName(source.name, "角色" + (index + 1)),
       staminaDone: source.staminaDone === true,
       ...normalizeCharacterProfile(source),
+      ...normalizeCharacterMeta(source, activeRaids),
       ...(characterQuota ? { raidRewardQuota: characterQuota } : {}),
       raids: activeRaids.map(function normalizeRaid(raidName) {
         const existing = byName.get(raidNameKey(raidName));
@@ -557,6 +618,59 @@
     };
   }
 
+  function normalizeCustomTasks(value) {
+    if (!Array.isArray(value)) return [];
+    const tasks = [];
+    const ids = new Set();
+    for (const entry of value) {
+      if (!entry || typeof entry !== "object") continue;
+      const name = typeof entry.name === "string" ? entry.name.trim().slice(0, ROSTER_NAME_LIMIT) : "";
+      if (!name) continue;
+      const id = typeof entry.id === "string" && entry.id.trim() && !ids.has(entry.id)
+        ? entry.id.trim().slice(0, 64)
+        : createId("task");
+      if (ids.has(id)) continue;
+      ids.add(id);
+      const scope = entry.scope === "account" ? "account" : "character";
+      const cycle = entry.cycle === "weekly" ? "weekly" : "daily";
+      const cycleDate = typeof entry.cycleDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry.cycleDate)
+        ? entry.cycleDate : "";
+      const done = {};
+      if (entry.done && typeof entry.done === "object" && !Array.isArray(entry.done)) {
+        for (const [targetId, checked] of Object.entries(entry.done)) {
+          if (checked === true && targetId.trim()) done[targetId] = true;
+        }
+      }
+      tasks.push({ id, name, scope, cycle, cycleDate, done });
+      if (tasks.length >= CUSTOM_TASK_LIMIT) break;
+    }
+    return tasks;
+  }
+
+  function normalizeActivityLog(value) {
+    if (!Array.isArray(value)) return [];
+    const byDate = new Map();
+    for (const entry of value) {
+      if (!entry || typeof entry !== "object") continue;
+      const date = typeof entry.date === "string" ? entry.date.trim() : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const staminaDone = Number.isSafeInteger(entry.staminaDone) && entry.staminaDone >= 0 ? entry.staminaDone : 0;
+      const raidClears = Number.isSafeInteger(entry.raidClears) && entry.raidClears >= 0 ? entry.raidClears : 0;
+      const byRaid = {};
+      if (entry.byRaid && typeof entry.byRaid === "object" && !Array.isArray(entry.byRaid)) {
+        for (const [raidName, count] of Object.entries(entry.byRaid)) {
+          if (raidName.trim() && Number.isSafeInteger(count) && count > 0) {
+            byRaid[raidName.trim()] = count;
+          }
+        }
+      }
+      byDate.set(date, { date, staminaDone, raidClears, byRaid });
+    }
+    return Array.from(byDate.values())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .slice(-ACTIVITY_LOG_LIMIT);
+  }
+
   function normalizeServerState(serverId, value) {
     const def = getServerDef(serverId);
     const source = value && typeof value === "object" ? value : {};
@@ -564,12 +678,19 @@
     const raidMode = getRaidMode({ serverId: def.id, raidMode: source.raidMode });
     const raidCatalog = normalizeRaidCatalog(def, source.raidCatalog, raidMode);
     const activeRaids = normalizeActiveRaids(def, raidCatalog, source.activeRaids, raidMode);
+    const customTasks = normalizeCustomTasks(source.customTasks);
+    const activityLog = normalizeActivityLog(source.activityLog);
+    const lastRaidCycleResetAt = Number.isSafeInteger(source.lastRaidCycleResetAt) && source.lastRaidCycleResetAt > 0
+      ? source.lastRaidCycleResetAt : 0;
     return {
       serverId: def.id,
       maxAttempts,
       raidMode,
       raidCatalog,
       activeRaids,
+      ...(lastRaidCycleResetAt ? { lastRaidCycleResetAt } : {}),
+      ...(customTasks.length ? { customTasks } : {}),
+      ...(activityLog.length ? { activityLog } : {}),
       accounts: normalizeSiblings(source.accounts, "account", (account, id, accountIndex) => {
         const sourceZones = Array.isArray(account.zones)
           ? account.zones
@@ -652,6 +773,7 @@
     }]));
 
     let characterCount = 0;
+    let archivedCount = 0;
     let staminaDone = 0;
     let raidsDoneToday = 0;
     let raidsRequiredToday = 0;
@@ -661,17 +783,24 @@
     for (const account of server.accounts) {
       for (const zone of account.zones) {
         for (const character of zone.characters) {
+          if (isCharacterArchived(character)) {
+            archivedCount += 1;
+            continue;
+          }
           characterCount += 1;
           if (character.staminaDone) staminaDone += 1;
           for (const raid of character.raids) {
             const bucket = totals.get(raid.name);
+            const ignored = isRaidIgnored(character, raid.name);
             const clears = repeatable ? getRaidClears(raid).length : Number(raid.doneToday);
-            const pending = (repeatable || !raid.doneToday) && !raidClearBlockers(account, character, raid).length;
-            bucket.characters += 1;
-            bucket.remaining += raid.remaining;
+            const pending = !ignored && (repeatable || !raid.doneToday) && !raidClearBlockers(account, character, raid).length;
+            if (!ignored) {
+              bucket.characters += 1;
+              bucket.remaining += raid.remaining;
+            }
             bucket.doneToday += clears;
             raidsDoneToday += clears;
-            const required = repeatable ? clears + Number(pending) : Number(clears > 0 || pending);
+            const required = ignored ? clears : (repeatable ? clears + Number(pending) : Number(clears > 0 || pending));
             bucket.requiredToday += required;
             raidsRequiredToday += required;
             if (pending) raidsPending += 1;
@@ -685,6 +814,7 @@
       accountCount: server.accounts.length,
       zoneCount: zones.length,
       characterCount: characterCount,
+      archivedCount: archivedCount,
       staminaDone: staminaDone,
       staminaPending: characterCount - staminaDone,
       raidsDoneToday: raidsDoneToday,
@@ -832,6 +962,9 @@
       for (const character of zone.characters) {
         const record = character.raids.find((entry) => entry.name === previousName);
         if (record) record.name = nextName;
+        if (Array.isArray(character.ignoredRaids)) {
+          character.ignoredRaids = character.ignoredRaids.map((entry) => entry === previousName ? nextName : entry);
+        }
       }
     }
     return { changed: true, server, message: "" };
@@ -870,19 +1003,121 @@
     return new Date(Date.UTC(year, month - 1, cycleDay)).toISOString().slice(0, 10);
   }
 
+  function weeklyCycleKey(value) {
+    const { year, month, day, hour } = shanghaiDateParts(value);
+    const cycleUtc = new Date(Date.UTC(year, month - 1, day - Number(hour < DAILY_RESET_HOUR)));
+    const diffToMon = (cycleUtc.getUTCDay() + 6) % 7;
+    cycleUtc.setUTCDate(cycleUtc.getUTCDate() - diffToMon);
+    return cycleUtc.toISOString().slice(0, 10);
+  }
+
+  function shanghaiEpoch(year, month, day, hour, minute = 0, second = 0) {
+    return Date.UTC(year, month - 1, day, hour - 8, minute, second);
+  }
+
+  function getResetSchedule(serverId, value) {
+    const clock = value instanceof Date && Number.isFinite(value.getTime()) ? value : new Date();
+    const nowMs = clock.getTime();
+    const { year, month, day } = shanghaiDateParts(clock);
+    const todayDailyAt = shanghaiEpoch(year, month, day, DAILY_RESET_HOUR);
+    const nextDailyAt = nowMs < todayDailyAt
+      ? todayDailyAt
+      : shanghaiEpoch(year, month, day + 1, DAILY_RESET_HOUR);
+
+    const raidHour = serverId === "season" ? 10 : DAILY_RESET_HOUR;
+    let latestRaidResetAt = 0;
+    let nextRaidResetAt = Infinity;
+    for (let offset = -7; offset <= 7; offset += 1) {
+      const candidate = new Date(Date.UTC(year, month - 1, day + offset));
+      const dow = candidate.getUTCDay();
+      if (dow !== 1 && dow !== 3) continue;
+      const epoch = shanghaiEpoch(candidate.getUTCFullYear(), candidate.getUTCMonth() + 1, candidate.getUTCDate(), raidHour);
+      if (epoch <= nowMs && epoch > latestRaidResetAt) latestRaidResetAt = epoch;
+      if (epoch > nowMs && epoch < nextRaidResetAt) nextRaidResetAt = epoch;
+    }
+    return {
+      nextDailyAt,
+      nextRaidResetAt,
+      latestRaidResetAt,
+      raidResetLabel: serverId === "season" ? "团本轮换" : "团本刷新",
+    };
+  }
+
+  function markRaidCycleReset(serverState, timestamp = Date.now()) {
+    if (!serverState || typeof serverState !== "object") return serverState;
+    if (Number.isSafeInteger(timestamp) && timestamp > 0) {
+      serverState.lastRaidCycleResetAt = timestamp;
+    }
+    return serverState;
+  }
+
+  function captureDailyActivity(serverState, date) {
+    if (!serverState || !/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return serverState;
+    let staminaDone = 0;
+    let raidClears = 0;
+    const byRaid = {};
+    for (const zone of serverZones(serverState)) {
+      for (const character of zone.characters) {
+        if (character.staminaDone) staminaDone += 1;
+        for (const raid of character.raids) {
+          const count = getRaidClears(raid).length;
+          if (!count) continue;
+          raidClears += count;
+          byRaid[raid.name] = (byRaid[raid.name] || 0) + count;
+        }
+      }
+    }
+    if (staminaDone === 0 && raidClears === 0) return serverState;
+    const log = Array.isArray(serverState.activityLog) ? serverState.activityLog.slice() : [];
+    const index = log.findIndex((entry) => entry.date === date);
+    const nextEntry = { date, staminaDone, raidClears, byRaid };
+    if (index >= 0) log[index] = nextEntry;
+    else log.push(nextEntry);
+    serverState.activityLog = normalizeActivityLog(log);
+    return serverState;
+  }
+
+  function resetCustomTasks(serverState, today, weekKey, resetDaily) {
+    if (!Array.isArray(serverState?.customTasks) || !serverState.customTasks.length) return serverState;
+    serverState.customTasks = serverState.customTasks.map((task) => {
+      if (task.cycle === "weekly") {
+        if (!task.cycleDate) return { ...task, cycleDate: weekKey };
+        if (task.cycleDate === weekKey) return task;
+        return { ...task, cycleDate: weekKey, done: {} };
+      }
+      if (!task.cycleDate && !resetDaily) return { ...task, cycleDate: today };
+      if (!resetDaily && task.cycleDate === today) return task;
+      return { ...task, cycleDate: today, done: {} };
+    });
+    return serverState;
+  }
+
   function ensureDailyReset(appState, now) {
     const state = normalizeAppState(appState);
     const clock = now instanceof Date ? now : new Date();
     const today = dailyCycleKey(clock);
+    const weekKey = weeklyCycleKey(clock);
     const legacy = state.dailyResetHour !== DAILY_RESET_HOUR;
     state.dailyResetHour = DAILY_RESET_HOUR;
     if (legacy && shanghaiDateParts(clock).hour < DAILY_RESET_HOUR) {
       state.dailyDate = today;
+      resetCustomTasks(state.servers.season, today, weekKey, false);
+      resetCustomTasks(state.servers.regular, today, weekKey, false);
       return { state: state, reset: false };
     }
-    if (state.dailyDate === today) return { state: state, reset: false };
+    if (state.dailyDate === today) {
+      resetCustomTasks(state.servers.season, today, weekKey, false);
+      resetCustomTasks(state.servers.regular, today, weekKey, false);
+      return { state: state, reset: false };
+    }
+    if (state.dailyDate) {
+      captureDailyActivity(state.servers.season, state.dailyDate);
+      captureDailyActivity(state.servers.regular, state.dailyDate);
+    }
     state.servers.season = resetDailyProgress(state.servers.season);
     state.servers.regular = resetDailyProgress(state.servers.regular);
+    resetCustomTasks(state.servers.season, today, weekKey, true);
+    resetCustomTasks(state.servers.regular, today, weekKey, true);
     state.dailyDate = today;
     return { state: state, reset: true };
   }
@@ -1447,6 +1682,12 @@
     recordRaidClear: recordRaidClear,
     undoRaidClear: undoRaidClear,
     canCompleteRaid: canCompleteRaid,
+    isCharacterArchived: isCharacterArchived,
+    isRaidIgnored: isRaidIgnored,
+    markRaidCycleReset: markRaidCycleReset,
+    weeklyCycleKey: weeklyCycleKey,
+    getResetSchedule: getResetSchedule,
+    normalizeCustomTasks: normalizeCustomTasks,
     applyRaidCompletion: applyRaidCompletion,
     undoRaidCompletion: undoRaidCompletion,
     createAccount: createAccount,

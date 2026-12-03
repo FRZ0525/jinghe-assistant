@@ -4,20 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#fcf8f4">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="description" content="记录晶核常规服和赛季服的副本次数与每日体力。">
   <title>晶核助手</title>
   <link rel="icon" href="./assets/app-icon.png">
+  <link rel="apple-touch-icon" href="./assets/app-icon.png">
+  <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./assets/fonts/fonts.css?v=242dfb3fb40b">
-  <link rel="stylesheet" href="./styles.css?v=b227f679b64b">
-  <script src="./tracker.js?v=06eb683647c5" defer></script>
-  <script src="./roster-ocr.js?v=bd277686fe84" defer></script>
-  <script src="./roster-layout.js?v=86055fdc4f81" defer></script>
-  <script src="./roster-import.js?v=4a8e90435568" defer></script>
-  <script src="./sync-merge.js?v=202cf5b5b7f0" defer></script>
-  <script src="./sync-client.js?v=a1e884c9d4ac" defer></script>
-  <script src="./market-client.js?v=4e48d8fdff3e" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=544061a449f2">
+  <script src="./tracker.js?v=684b92741b41" defer></script>
+  <script src="./roster-ocr.js?v=15f9b2670f87" defer></script>
+  <script src="./roster-layout.js?v=8d29df622f48" defer></script>
+  <script src="./roster-import.js?v=f0483291e156" defer></script>
+  <script src="./sync-merge.js?v=1148621f68ed" defer></script>
+  <script src="./sync-client.js?v=502cc56d2de3" defer></script>
+  <script src="./market-client.js?v=98b3512592de" defer></script>
   <script src="./recovery.js?v=71e2038f114a" defer></script>
-  <script src="./app.js?v=2bf9da625070" defer></script>
+  <script src="./app.js?v=92ebd27b1b18" defer></script>
+  <script src="./features.js?v=bd237aebeec4" defer></script>
 </head>
 <body data-server="regular">
   <div class="app-shell">
@@ -38,12 +42,14 @@
           </button>
         </nav>
         <div class="header-actions">
+          <button class="nav-button theme-toggle" type="button" id="theme-toggle" aria-label="切换显示主题" title="切换显示主题">自动</button>
           <button class="save-status sync-trigger" id="open-sync" type="button" aria-haspopup="dialog" aria-controls="sync-dialog" aria-label="打开设备同步">
             <span id="sync-badge" role="status">设备同步</span>
           </button>
           <div class="more-wrap">
             <button class="nav-button" type="button" id="open-more" aria-expanded="false" aria-controls="more-menu" aria-haspopup="true">更多<span class="nav-chevron" aria-hidden="true"></span></button>
             <div class="menu" id="more-menu" hidden role="menu">
+              <button class="menu-item" type="button" id="open-stats" role="menuitem" aria-haspopup="dialog" aria-controls="stats-dialog">战绩统计</button>
               <button class="menu-item" type="button" id="open-font-settings" role="menuitem" aria-haspopup="dialog" aria-controls="font-settings-dialog">字体设置</button>
               <button class="menu-item" type="button" id="open-backup" role="menuitem">数据备份</button>
               <button class="menu-item" type="button" id="open-recovery" role="menuitem">恢复点</button>
@@ -62,8 +68,16 @@
             <h1 id="workspace-title">常规服</h1>
             <p class="roster-meta" id="roster-meta"></p>
             <p class="today-subtitle" id="workspace-subtitle">北京时间 06:00 重置今日标记，剩余次数不会自动恢复</p>
+            <p class="cycle-countdown" id="cycle-countdown"></p>
           </header>
           <img class="today-mascot" src="./assets/crystal-fox.webp?v=859ca80b51cb" alt="" width="512" height="358" decoding="async">
+          <div class="cycle-reminder" id="cycle-reminder" hidden>
+            <span id="cycle-reminder-text"></span>
+            <div class="cycle-reminder-actions">
+              <button class="button button--primary" type="button" id="cycle-reminder-restore">去恢复副本次数</button>
+              <button class="button button--quiet" type="button" id="cycle-reminder-dismiss">知道了</button>
+            </div>
+          </div>
           <nav class="tool-nav" id="tool-nav" aria-label="常规服记录工具">
             <button class="tool-button" type="button" data-tool="raids" aria-pressed="true">
               <span class="nav-icon" aria-hidden="true">✧</span>
@@ -72,6 +86,10 @@
             <button class="tool-button" type="button" data-tool="stamina" aria-pressed="false">
               <span class="nav-icon" aria-hidden="true">ϟ</span>
               <span class="tool-copy"><strong>每日体力</strong><small id="tool-stamina-summary"></small></span>
+            </button>
+            <button class="tool-button" type="button" data-tool="tasks" aria-pressed="false">
+              <span class="nav-icon" aria-hidden="true">☑</span>
+              <span class="tool-copy"><strong>日常/周常</strong><small id="tool-tasks-summary"></small></span>
             </button>
           </nav>
         </section>
@@ -83,6 +101,10 @@
           <div class="market-result" id="market-result" hidden>
             <p class="market-ratio" id="market-unit-ratio"></p>
             <p class="market-ratio" id="market-ratio"></p>
+          </div>
+          <div class="market-actions">
+            <button class="button button--secondary market-action-btn" type="button" id="market-manual-refresh" title="刷新报价（60秒冷却）">刷新报价</button>
+            <button class="button button--secondary market-action-btn" type="button" id="open-market-tools" aria-haspopup="dialog" aria-controls="market-tools-dialog">换算与走势</button>
           </div>
           <div class="market-feedback">
             <p id="market-status" role="status">正在获取报价…</p>
@@ -100,15 +122,23 @@
               <button class="button button--primary" type="button" id="add-account"><span class="add-icon" aria-hidden="true">+</span>添加账号</button>
             </div>
           </div>
-          <div class="work-toolbar">
+          <div class="work-toolbar" id="work-toolbar">
             <div class="role-search-wrap">
               <input class="role-search" id="role-search" type="search" autocomplete="off" maxlength="80" aria-label="搜索账号、区服、角色或团本" placeholder="搜索账号、区服、角色或团本">
               <button class="search-clear" id="clear-role-search" type="button" aria-label="清除搜索" hidden>×</button>
             </div>
             <div class="filter-bar" id="filters" aria-label="筛选角色"></div>
+            <select class="role-sort" id="role-sort" aria-label="角色排序方式">
+              <option value="default">默认顺序</option>
+              <option value="power">战力从高到低</option>
+              <option value="level">等级从高到低</option>
+              <option value="pending">待办优先</option>
+            </select>
+            <button class="filter-button archived-toggle" type="button" id="toggle-archived" aria-pressed="false" hidden>显示已归档</button>
             <p class="search-results" id="search-results" role="status" hidden></p>
           </div>
           <div class="account-list" id="account-list"></div>
+          <div class="custom-tasks-panel" id="custom-tasks-panel" hidden></div>
         </section>
 
         <section class="panel" id="raid-settings" aria-labelledby="raid-settings-title">
@@ -346,10 +376,14 @@
 
   <dialog class="dialog" id="recovery-dialog" aria-labelledby="recovery-title">
     <div class="dialog-header"><h2 id="recovery-title">恢复点</h2></div>
-    <p class="dialog-message">此浏览器保留最近 8 次批量变更的恢复点。</p>
+    <div class="segmented-tabs" id="recovery-tabs" role="tablist" aria-label="恢复来源">
+      <button class="segmented-tab" type="button" role="tab" data-recovery-tab="local" aria-selected="true">本机恢复点</button>
+      <button class="segmented-tab" type="button" role="tab" data-recovery-tab="cloud" aria-selected="false">云端历史快照</button>
+    </div>
+    <p class="dialog-message" id="recovery-scope-note">此浏览器保留最近 8 次批量变更的恢复点。</p>
     <p class="dialog-message" id="recovery-message" role="status"></p>
     <div class="recovery-list" id="recovery-list"></div>
-    <div class="dialog-actions"><button class="button button--quiet" type="button" id="close-recovery">关闭</button></div>
+    <div class="dialog-actions"><button class="button button--secondary" type="button" id="close-recovery">关闭</button></div>
   </dialog>
 
   <dialog class="dialog" id="raid-quota-dialog" aria-labelledby="raid-quota-title" aria-describedby="raid-quota-description">
@@ -402,7 +436,7 @@
         <div class="roster-source-actions">
           <button class="button button--primary" type="button" id="roster-paste-image">粘贴截图</button>
           <button class="button button--secondary" type="button" id="roster-choose-images">上传截图</button>
-          <input type="file" id="roster-screenshot" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" multiple hidden>
+          <input type="file" id="roster-screenshot" accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.png,.jpg,.jpeg,.webp,.heic,.heif" multiple hidden>
         </div>
         <p class="dialog-message roster-paste-help">也可按 Ctrl+V 或 ⌘V。截图在本机识别，可分别设置导入账号与区服。</p>
         <div class="roster-image-options" id="roster-image-options" hidden>
@@ -422,6 +456,7 @@
           </div>
           <ul class="roster-images" id="roster-images" aria-label="截图与导入归属" hidden></ul>
           <div class="roster-recognize-actions">
+            <button class="button button--secondary" type="button" id="recognize-roster-ai" hidden disabled>AI 精准识别</button>
             <button class="button button--primary" type="button" id="recognize-roster" disabled>识别截图</button>
           </div>
         </div>
@@ -513,6 +548,170 @@
       </div>
     </form>
   </dialog>
+
+  <dialog class="dialog" id="character-edit-dialog" aria-labelledby="char-edit-title">
+    <form id="character-edit-form">
+      <div class="dialog-header"><h2 id="char-edit-title">编辑角色资料</h2></div>
+      <div class="char-edit-grid">
+        <label class="dialog-field">
+          <span>角色名称</span>
+          <input type="text" id="char-edit-name" maxlength="40" autocomplete="off" required>
+        </label>
+        <label class="dialog-field">
+          <span>职业</span>
+          <input type="text" id="char-edit-job" list="job-presets" maxlength="20" autocomplete="off" placeholder="例如 魔剑士、赏金猎人">
+          <datalist id="job-presets">
+            <option value="魔剑士"><option value="狂战士"><option value="魔导师"><option value="元素师">
+            <option value="诡术师"><option value="赏金猎人"><option value="枪炮师"><option value="剑侍">
+            <option value="镰卫"><option value="云心"><option value="碎星"><option value="冰影">
+            <option value="发明家"><option value="霜伶">
+          </datalist>
+        </label>
+      </div>
+      <div class="char-edit-grid char-edit-grid--compact">
+        <label class="dialog-field">
+          <span>等级</span>
+          <input type="number" id="char-edit-level" min="1" max="999" step="1" inputmode="numeric" placeholder="可选">
+        </label>
+        <label class="dialog-field">
+          <span>战力</span>
+          <input type="text" id="char-edit-power" maxlength="24" autocomplete="off" placeholder="例如 23.5万">
+        </label>
+      </div>
+      <div class="dialog-field">
+        <span>快捷标签</span>
+        <div class="tag-presets" id="char-edit-tag-presets">
+          <button type="button" class="tag-preset" data-tag="主力">主力</button>
+          <button type="button" class="tag-preset" data-tag="搬砖">搬砖</button>
+          <button type="button" class="tag-preset" data-tag="小号">小号</button>
+          <button type="button" class="tag-preset" data-tag="养号">养号</button>
+          <button type="button" class="tag-preset" data-tag="混团">混团</button>
+        </div>
+        <input type="text" id="char-edit-tags" maxlength="80" autocomplete="off" placeholder="多个标签用逗号分隔，最多 5 个">
+      </div>
+      <label class="dialog-field">
+        <span>备注</span>
+        <input type="text" id="char-edit-note" maxlength="80" autocomplete="off" placeholder="例如 缺武器徽章 / 只刷体力">
+      </label>
+      <label class="raid-restore-total char-archived-check">
+        <input type="checkbox" id="char-edit-archived"> 归档此角色（暂不计入每日待办统计）
+      </label>
+      <div class="dialog-section" id="char-edit-ignored-section">
+        <p class="dialog-message">忽略不打的团本（勾选后不计入「仅待打」和剩余待办统计）</p>
+        <div class="ignored-raids-list" id="char-edit-ignored-raids"></div>
+      </div>
+      <p class="dialog-message" id="char-edit-error" data-state="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button button--quiet" type="button" id="close-char-edit">取消</button>
+        <button class="button button--primary" type="submit">保存资料</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="market-tools-dialog" aria-labelledby="market-tools-title">
+    <div class="dialog-header"><h2 id="market-tools-title">比例换算与近期走势</h2></div>
+    <div class="dialog-section">
+      <p class="dialog-message" id="market-tools-rate-note">正在读取当前比例…</p>
+      <div class="market-calc-grid">
+        <label class="dialog-field">
+          <span id="market-calc-coins-label">货币数量（万个）</span>
+          <input type="number" id="market-calc-coins" min="0" step="any" inputmode="decimal" placeholder="例如 100">
+        </label>
+        <label class="dialog-field">
+          <span>折合人民币（元）</span>
+          <input type="number" id="market-calc-rmb" min="0" step="any" inputmode="decimal" placeholder="例如 50">
+        </label>
+      </div>
+      <div class="market-fee-row">
+        <span>手续费</span>
+        <div class="segmented-tabs" id="market-fee-tabs">
+          <button type="button" class="segmented-tab" data-fee="0" aria-pressed="true">0% 无费</button>
+          <button type="button" class="segmented-tab" data-fee="5" aria-pressed="false">5%</button>
+          <button type="button" class="segmented-tab" data-fee="8" aria-pressed="false">8%</button>
+        </div>
+        <strong class="market-calc-net" id="market-calc-net"></strong>
+      </div>
+    </div>
+    <div class="dialog-section">
+      <div class="market-chart-head">
+        <h3>历史报价走势</h3>
+        <div class="segmented-tabs" id="market-chart-range">
+          <button type="button" class="segmented-tab" data-days="7" aria-pressed="true">近 7 天</button>
+          <button type="button" class="segmented-tab" data-days="30" aria-pressed="false">近 30 天</button>
+        </div>
+      </div>
+      <p class="dialog-message" id="market-chart-stats">正在加载历史走势…</p>
+      <div class="market-chart-wrap" id="market-chart-wrap"></div>
+    </div>
+    <div class="dialog-actions">
+      <button class="button button--secondary" type="button" id="close-market-tools">关闭</button>
+    </div>
+  </dialog>
+
+  <dialog class="dialog" id="stats-dialog" aria-labelledby="stats-title">
+    <div class="dialog-header"><h2 id="stats-title">战绩统计</h2></div>
+    <div class="segmented-tabs" id="stats-range-tabs">
+      <button type="button" class="segmented-tab" data-stats-days="1" aria-pressed="true">今日</button>
+      <button type="button" class="segmented-tab" data-stats-days="7" aria-pressed="false">近 7 天</button>
+      <button type="button" class="segmented-tab" data-stats-days="30" aria-pressed="false">近 30 天</button>
+    </div>
+    <div class="stats-grid" id="stats-cards"></div>
+    <div class="dialog-section">
+      <h3 class="stats-subheading">分团本通关次数</h3>
+      <div class="stats-bars" id="stats-raid-bars"></div>
+    </div>
+    <div class="dialog-section">
+      <h3 class="stats-subheading">每日记录趋势</h3>
+      <div class="stats-daily-chart" id="stats-daily-chart"></div>
+    </div>
+    <div class="dialog-actions">
+      <button class="button button--secondary" type="button" id="close-stats">关闭</button>
+    </div>
+  </dialog>
+
+  <dialog class="dialog" id="custom-task-dialog" aria-labelledby="custom-task-title">
+    <form id="custom-task-form">
+      <div class="dialog-header"><h2 id="custom-task-title">添加日常 / 周常项目</h2></div>
+      <div class="dialog-field">
+        <span>常用预设</span>
+        <div class="tag-presets" id="custom-task-presets">
+          <button type="button" class="tag-preset" data-name="深渊暗狱" data-scope="character" data-cycle="daily">深渊暗狱</button>
+          <button type="button" class="tag-preset" data-name="虚空试界" data-scope="character" data-cycle="daily">虚空试界</button>
+          <button type="button" class="tag-preset" data-name="历战试炼" data-scope="character" data-cycle="weekly">历战试炼</button>
+          <button type="button" class="tag-preset" data-name="舰队任务" data-scope="character" data-cycle="weekly">舰队任务</button>
+          <button type="button" class="tag-preset" data-name="周常商店" data-scope="account" data-cycle="weekly">周常商店</button>
+        </div>
+      </div>
+      <label class="dialog-field">
+        <span>项目名称</span>
+        <input type="text" id="task-edit-name" maxlength="40" autocomplete="off" required placeholder="例如 虚空试界">
+      </label>
+      <div class="char-edit-grid">
+        <label class="dialog-field">
+          <span>记录维度</span>
+          <select id="task-edit-scope">
+            <option value="character">按角色勾选</option>
+            <option value="account">按账号勾选</option>
+          </select>
+        </label>
+        <label class="dialog-field">
+          <span>重置周期</span>
+          <select id="task-edit-cycle">
+            <option value="daily">每日 06:00 重置</option>
+            <option value="weekly">每周一 06:00 重置</option>
+          </select>
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button class="button button--quiet" type="button" id="close-custom-task">取消</button>
+        <button class="button button--primary" type="submit">保存项目</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="global-drop-overlay" id="global-drop-overlay" hidden>
+    <div class="global-drop-box">松开截图以导入识别</div>
+  </div>
 
   <div class="toast" id="toast" hidden>
     <span id="toast-message" role="status"></span>

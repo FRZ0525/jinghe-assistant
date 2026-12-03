@@ -1,0 +1,25 @@
+{
+  "name": "晶核助手",
+  "short_name": "晶核助手",
+  "description": "记录《晶核》常规服和赛季服的副本次数、每日体力与周常清单。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fcf8f4",
+  "theme_color": "#906bc9",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/assets/app-icon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

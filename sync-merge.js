@@ -14,12 +14,14 @@
   const children = {
     document: { servers: "servers" },
     servers: { regular: "server", season: "server" },
-    server: { accounts: "accounts", raidCatalog: "catalog" },
+    server: { accounts: "accounts", raidCatalog: "catalog", customTasks: "customTasks", activityLog: "activityLog" },
     account: { zones: "zones", raidQuota: "raidQuota" },
     raidQuota: { total: "accountQuota", raids: "quotaRaids" },
     zone: { characters: "characters" },
     character: { raids: "raids", raidRewardQuota: "characterQuota" },
     raid: { clearsToday: "clears" },
+    customTask: { done: "taskDone" },
+    activityDay: { byRaid: "byRaid" },
   };
   const collections = {
     accounts: { key: "id", shape: "account", label: "账号" },
@@ -29,6 +31,8 @@
     clears: { key: "id", shape: "clear", label: "通关" },
     quotaRaids: { key: "name", shape: "accountQuota", label: "账号团本" },
     catalog: { key: "name", shape: "option", label: "团本目录" },
+    customTasks: { key: "id", shape: "customTask", label: "自定义清单" },
+    activityLog: { key: "date", shape: "activityDay", label: "战绩统计" },
   };
   const labels = new Map(Object.entries({
     servers: "两服",
@@ -51,6 +55,19 @@
     detail: "说明",
     level: "等级",
     power: "战力",
+    job: "职业",
+    tags: "标签",
+    note: "备注",
+    archived: "归档状态",
+    ignoredRaids: "忽略团本",
+    lastRaidCycleResetAt: "上次团本重置",
+    customTasks: "自定义清单",
+    activityLog: "战绩统计",
+    done: "完成状态",
+    cycle: "刷新周期",
+    scope: "记录维度",
+    raidClears: "团本通关",
+    byRaid: "分团本统计",
   }));
 
   function own(value, key) {
