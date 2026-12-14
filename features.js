@@ -113,13 +113,16 @@
     const now = new Date();
     const schedule = Tracker.getResetSchedule(server.serverId, now);
     const countdown = byId("cycle-countdown");
-    if (countdown) {
+    const mobileCountdown = byId("mobile-countdown");
+    if (countdown || mobileCountdown) {
       const dailyLeft = formatDuration(schedule.nextDailyAt - now.getTime());
       const raidLeft = Number.isFinite(schedule.nextRaidResetAt)
         ? formatDuration(schedule.nextRaidResetAt - now.getTime())
         : "";
-      countdown.textContent = "距下次日切 " + dailyLeft +
+      const countdownText = "距下次日切 " + dailyLeft +
         (raidLeft ? " · 距" + schedule.raidResetLabel + " " + raidLeft : "");
+      if (countdown) countdown.textContent = countdownText;
+      if (mobileCountdown) mobileCountdown.textContent = countdownText;
     }
     const reminder = byId("cycle-reminder");
     if (!reminder) return;
@@ -512,7 +515,7 @@
     const rate = activePerYuan();
     byId("market-tools-rate-note").textContent = rate > 0
       ? "当前参考比例：1元 = " + rate.toFixed(4) + " 万" + currency
-      : "当前尚未获取今日有效报价，可先在顶部刷新报价。";
+      : "当前尚未获取今日有效报价，可先在币价弹窗中刷新报价。";
     if (!byId("market-calc-coins").value && rate > 0) byId("market-calc-coins").value = "100";
     syncCoinsToRmb();
     marketToolsDialog.showModal();
@@ -643,12 +646,15 @@
     }
   }
 
-  byId("open-stats")?.addEventListener("click", () => {
+  function openStatsDialog() {
     app()?.closeMenus();
     renderStatsDialog();
     statsDialog.showModal();
-  });
-  byId("close-stats")?.addEventListener("click", () => statsDialog.close());
+    app()?.syncQuickNav?.();
+  }
+
+  byId("open-stats")?.addEventListener("click", openStatsDialog);
+  byId("close-stats")?.addEventListener("click", () => { statsDialog.close(); app()?.syncQuickNav?.(); });
   byId("stats-range-tabs")?.addEventListener("click", (event) => {
     const btn = event.target.closest("button[data-stats-days]");
     if (!btn) return;
@@ -896,6 +902,7 @@
 
   window.JingheFeatures = {
     openCharacterEdit,
+    openStatsDialog,
     renderTasksPanel,
     tasksSummaryText,
     refreshOverview,

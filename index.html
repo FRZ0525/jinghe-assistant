@@ -11,7 +11,7 @@
   <link rel="apple-touch-icon" href="./assets/app-icon.png?v=13039d4a5d06">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./assets/fonts/fonts.css?v=242dfb3fb40b">
-  <link rel="stylesheet" href="./styles.css?v=b805618a6a79">
+  <link rel="stylesheet" href="./styles.css?v=a343008c0204">
   <script src="./tracker.js?v=dfcc6d849288" defer></script>
   <script src="./roster-ocr.js?v=15f9b2670f87" defer></script>
   <script src="./roster-layout.js?v=8d29df622f48" defer></script>
@@ -20,8 +20,8 @@
   <script src="./sync-client.js?v=502cc56d2de3" defer></script>
   <script src="./market-client.js?v=98b3512592de" defer></script>
   <script src="./recovery.js?v=71e2038f114a" defer></script>
-  <script src="./app.js?v=92ebd27b1b18" defer></script>
-  <script src="./features.js?v=63773bdcc8df" defer></script>
+  <script src="./app.js?v=515bd3f0c3bb" defer></script>
+  <script src="./features.js?v=e9157217adb0" defer></script>
 </head>
 <body data-server="regular">
   <div class="app-shell">
@@ -31,6 +31,32 @@
           <img class="brand-icon" src="./assets/app-icon.png?v=13039d4a5d06" alt="" width="52" height="52">
           <span class="brand-name">晶核助手</span>
         </div>
+        <nav class="quick-nav" aria-label="快捷导航">
+          <button type="button" id="quick-records" aria-current="page">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="18" rx="3"/><rect x="9" y="2" width="6" height="4" rx="1.5"/><path d="m8 13 3 3 5-6"/>
+            </svg>
+            <span>记录</span>
+          </button>
+          <button type="button" id="quick-stats" aria-haspopup="dialog" aria-controls="stats-dialog">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 21h18M6 17v-6m6 6V3m6 14V7"/>
+            </svg>
+            <span>统计</span>
+          </button>
+          <button type="button" id="quick-market" aria-haspopup="dialog" aria-controls="market-dialog">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5"/><path d="m8 7 4 5 4-5m-7 5h6m-6 3h6m-3-3v6"/>
+            </svg>
+            <span>币价</span>
+          </button>
+          <button type="button" id="quick-settings" aria-haspopup="dialog" aria-controls="raid-settings">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>
+            </svg>
+            <span>副本设置</span>
+          </button>
+        </nav>
         <nav class="server-switch" id="server-nav" aria-label="服务器">
           <button class="server-option" type="button" data-select-server="regular" aria-pressed="true">
             <span class="server-icon" aria-hidden="true">✦</span>
@@ -49,11 +75,9 @@
           <div class="more-wrap">
             <button class="nav-button" type="button" id="open-more" aria-expanded="false" aria-controls="more-menu" aria-haspopup="true">更多<span class="nav-chevron" aria-hidden="true"></span></button>
             <div class="menu" id="more-menu" hidden role="menu">
-              <button class="menu-item" type="button" id="open-stats" role="menuitem" aria-haspopup="dialog" aria-controls="stats-dialog">战绩统计</button>
               <button class="menu-item" type="button" id="open-font-settings" role="menuitem" aria-haspopup="dialog" aria-controls="font-settings-dialog">字体设置</button>
               <button class="menu-item" type="button" id="open-backup" role="menuitem">数据备份</button>
               <button class="menu-item" type="button" id="open-recovery" role="menuitem">恢复点</button>
-              <button class="menu-item" type="button" id="jump-to-settings" role="menuitem">副本设置</button>
               <button class="menu-item" type="button" id="reset-daily" role="menuitem" disabled>重置今日进度</button>
             </div>
           </div>
@@ -62,7 +86,7 @@
     </header>
 
     <main class="workspace">
-      <div class="dashboard-overview">
+      <aside class="account-rail" aria-label="当前服与账号">
         <section class="today-strip" aria-labelledby="workspace-title">
           <header class="today-header">
             <h1 id="workspace-title">常规服</h1>
@@ -71,6 +95,13 @@
             <p class="cycle-countdown" id="cycle-countdown"></p>
           </header>
           <img class="today-mascot" src="./assets/crystal-fox.webp?v=859ca80b51cb" alt="" width="512" height="358" decoding="async">
+        </section>
+        <section class="account-picker" id="account-picker" aria-label="选择账号">
+          <div class="picker-title"><h2>我的账号</h2><span id="account-count"></span></div>
+          <nav id="account-tabs" aria-label="切换账号"></nav>
+        </section>
+      </aside>
+      <div class="work-grid">
           <div class="cycle-reminder" id="cycle-reminder" hidden>
             <span id="cycle-reminder-text"></span>
             <div class="cycle-reminder-actions">
@@ -92,34 +123,20 @@
               <span class="tool-copy"><strong>日常/周常</strong><small id="tool-tasks-summary"></small></span>
             </button>
           </nav>
-        </section>
-        <section class="market-quote" aria-labelledby="market-title">
-          <div class="market-heading">
-            <h2><span class="market-coin" aria-hidden="true">✦</span><span id="market-title">今日铸纹币比例</span></h2>
-            <a id="market-source" href="https://www.hk1686.com/wares/?gameId=151&amp;goodsTypeId=51" target="_blank" rel="noopener noreferrer">铠甲兽挂单 ↗</a>
-          </div>
-          <div class="market-result" id="market-result" hidden>
-            <p class="market-ratio" id="market-unit-ratio"></p>
-            <p class="market-ratio" id="market-ratio"></p>
-          </div>
-          <div class="market-actions">
-            <button class="button button--secondary market-action-btn" type="button" id="market-manual-refresh" title="刷新报价（60秒冷却）">刷新报价</button>
-            <button class="button button--secondary market-action-btn" type="button" id="open-market-tools" aria-haspopup="dialog" aria-controls="market-tools-dialog">换算与走势</button>
-          </div>
-          <div class="market-feedback">
-            <p id="market-status" role="status">正在获取报价…</p>
-            <button class="button button--quiet" type="button" id="market-retry" hidden>刷新报价</button>
-          </div>
-        </section>
-      </div>
-
-      <div class="work-grid">
+          <p class="mobile-countdown" id="mobile-countdown" aria-hidden="true"></p>
         <section class="accounts-region" aria-labelledby="accounts-title">
           <div class="section-heading">
             <div class="section-title"><h2 id="accounts-title">账号与角色</h2></div>
             <div class="action-group">
-              <button class="button button--secondary" type="button" id="open-roster-import" aria-haspopup="dialog" aria-controls="roster-import-dialog">批量录入</button>
-              <button class="button button--primary" type="button" id="add-account"><span class="add-icon" aria-hidden="true">+</span>添加账号</button>
+              <details class="entry-menu" id="roster-actions">
+                <summary class="button button--secondary">账号管理<span class="nav-chevron" aria-hidden="true"></span></summary>
+                <div class="entry-menu-items">
+                  <button class="button" type="button" id="add-account">＋ 添加账号</button>
+                  <button class="button" type="button" id="open-roster-import" aria-haspopup="dialog" aria-controls="roster-import-dialog">批量录入</button>
+                </div>
+              </details>
+              <button class="button button--quiet" type="button" id="fold-all" hidden>全部折叠</button>
+              <button class="button button--quiet" type="button" id="toggle-profile" aria-pressed="false" hidden>精简显示</button>
             </div>
           </div>
           <div class="work-toolbar" id="work-toolbar">
@@ -134,54 +151,89 @@
               <option value="level">等级从高到低</option>
               <option value="pending">待办优先</option>
             </select>
+            <div class="filter-bar" id="raid-view" role="group" aria-label="副本视图" hidden>
+              <button class="filter-button" type="button" data-view="table">表格</button>
+              <button class="filter-button" type="button" data-view="cards">卡片</button>
+            </div>
             <button class="filter-button archived-toggle" type="button" id="toggle-archived" aria-pressed="false" hidden>显示已归档</button>
+            <details id="display-options" class="entry-menu" hidden>
+              <summary class="button button--secondary">显示<span class="nav-chevron" aria-hidden="true"></span></summary>
+              <div class="entry-menu-items" id="display-items"></div>
+            </details>
             <p class="search-results" id="search-results" role="status" hidden></p>
+          </div>
+          <div class="table-hint" id="table-hint" hidden>
+            <span id="table-instruction">点数字记 1 次通关</span>
+            <button type="button" class="button button--quiet" id="table-limit" aria-haspopup="dialog"></button>
+            <button type="button" class="button button--secondary" id="edit-counts" aria-pressed="false">修改次数</button>
           </div>
           <div class="account-list" id="account-list"></div>
           <div class="custom-tasks-panel" id="custom-tasks-panel" hidden></div>
         </section>
 
-        <section class="panel" id="raid-settings" aria-labelledby="raid-settings-title">
-          <div class="section-heading">
-            <div class="section-title">
-              <h2 id="raid-settings-title">副本设置</h2>
-              <p id="raid-settings-note">选择需要记录的副本。</p>
-            </div>
-            <button class="button button--quiet" type="button" id="toggle-raid-settings" aria-expanded="true" aria-controls="raid-settings-content">收起设置</button>
-          </div>
-          <div id="raid-settings-content">
-            <div class="settings-body">
-              <div class="raid-controls" id="raid-controls"></div>
-              <div class="raid-catalog-toolbar">
-                <label class="raid-mode-field" for="raid-mode">
-                  <span>启用方式</span>
-                  <select id="raid-mode">
-                    <option value="multi">多选副本</option>
-                    <option value="pair">双副本轮换</option>
-                  </select>
-                </label>
-                <button class="button button--secondary" type="button" id="open-raid-catalog" aria-haspopup="dialog" aria-controls="raid-catalog-dialog">管理副本</button>
-              </div>
-              <div class="attempt-control">
-                <span>角色单本默认上限</span>
-                <div class="attempt-stepper" aria-label="每副本次数上限">
-                  <button type="button" id="decrease-attempts" aria-label="降低次数上限">−</button>
-                  <strong id="max-attempts">3</strong>
-                  <button type="button" id="increase-attempts" aria-label="提高次数上限">+</button>
-                </div>
-              </div>
-            </div>
-            <div class="raid-overview" id="raid-overview" aria-label="各副本剩余次数"></div>
-          </div>
-          <div class="settings-actions">
-            <button class="button button--secondary" type="button" id="restore-raids">恢复副本次数</button>
-          </div>
-        </section>
       </div>
       <footer class="workspace-footer"><span class="local-status" id="storage-status" role="status">正在读取浏览器数据</span></footer>
       <noscript>请在浏览器中启用 JavaScript 后使用晶核助手。</noscript>
     </main>
   </div>
+
+  <dialog class="dialog" id="market-dialog" aria-labelledby="market-dialog-title">
+    <div class="dialog-header">
+      <h2 id="market-dialog-title">币价</h2>
+      <button class="button button--secondary" type="button" id="close-market" autofocus>关闭</button>
+    </div>
+    <section class="market-quote" aria-labelledby="market-title">
+      <div class="market-heading">
+        <h2><span class="market-coin" aria-hidden="true">✦</span><span id="market-title">今日铸纹币比例</span></h2>
+        <a id="market-source" href="https://www.hk1686.com/wares/?gameId=151&amp;goodsTypeId=51" target="_blank" rel="noopener noreferrer">铠甲兽挂单 ↗</a>
+      </div>
+      <div class="market-result" id="market-result" hidden>
+        <p class="market-ratio" id="market-unit-ratio"></p>
+        <p class="market-ratio" id="market-ratio"></p>
+      </div>
+      <div class="market-actions">
+        <button class="button button--secondary market-action-btn" type="button" id="market-manual-refresh" title="刷新报价（60秒冷却）">刷新报价</button>
+        <button class="button button--secondary market-action-btn" type="button" id="open-market-tools" aria-haspopup="dialog" aria-controls="market-tools-dialog">换算与走势</button>
+      </div>
+      <div class="market-feedback">
+        <p id="market-status" role="status">正在获取报价…</p>
+        <button class="button button--quiet" type="button" id="market-retry" hidden>刷新报价</button>
+      </div>
+    </section>
+  </dialog>
+
+  <dialog class="dialog" id="raid-settings" aria-labelledby="raid-settings-title">
+    <div class="dialog-header">
+      <div class="section-title">
+        <h2 id="raid-settings-title">副本设置</h2>
+        <p id="raid-settings-note">选择需要记录的副本。</p>
+      </div>
+      <button class="button button--secondary" type="button" id="close-raid-settings" autofocus>关闭</button>
+    </div>
+    <div id="raid-settings-content">
+      <div class="settings-body">
+        <div class="raid-controls" id="raid-controls"></div>
+        <div class="raid-catalog-toolbar">
+          <label class="raid-mode-field" for="raid-mode">
+            <span>启用方式</span>
+            <select id="raid-mode">
+              <option value="multi">多选副本</option>
+              <option value="pair">双副本轮换</option>
+            </select>
+          </label>
+          <button class="button button--secondary" type="button" id="open-raid-catalog" aria-haspopup="dialog" aria-controls="raid-catalog-dialog">管理副本</button>
+        </div>
+        <div class="attempt-control">
+          <span>角色单本默认上限</span>
+          <button type="button" class="button button--secondary" id="max-attempts" aria-haspopup="dialog"></button>
+        </div>
+      </div>
+      <div class="raid-overview" id="raid-overview" aria-label="各副本剩余次数"></div>
+    </div>
+    <div class="settings-actions">
+      <button class="button button--secondary" type="button" id="restore-raids">恢复副本次数</button>
+    </div>
+  </dialog>
 
   <dialog class="dialog font-settings-dialog" id="font-settings-dialog" aria-labelledby="font-settings-title">
     <header class="dialog-header"><h2 id="font-settings-title">字体设置</h2></header>
@@ -390,6 +442,27 @@
     <div class="dialog-actions dialog-footer"><button class="button button--secondary" type="button" id="close-recovery">关闭</button></div>
   </dialog>
 
+  <dialog class="dialog" id="manual-copy" aria-labelledby="manual-copy-title">
+    <form method="dialog">
+      <div class="dialog-header"><h2 id="manual-copy-title"></h2></div>
+      <label class="dialog-field">
+        <span>浏览器未允许自动复制，请长按或按 Ctrl+C 复制。</span>
+        <input type="text" id="manual-copy-value" readonly autofocus>
+      </label>
+      <div class="dialog-actions"><button class="button button--secondary">关闭</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="role-tools" aria-labelledby="role-tools-title">
+    <div class="dialog-header">
+      <h2 id="role-tools-title"></h2>
+      <button class="button button--secondary" type="button" id="close-role-tools" autofocus>关闭</button>
+    </div>
+    <p class="dialog-message">手工校正剩余次数，不扣除其他额度。</p>
+    <div class="raid-list" id="role-tools-raids"></div>
+    <div class="dialog-actions" id="role-tools-actions"></div>
+  </dialog>
+
   <dialog class="dialog" id="raid-quota-dialog" aria-labelledby="raid-quota-title" aria-describedby="raid-quota-description">
     <form id="raid-quota-form">
       <div class="dialog-header"><h2 id="raid-quota-title">团本额度</h2></div>
@@ -398,7 +471,7 @@
       <p class="dialog-message" id="raid-quota-error" data-state="error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="button button--quiet" type="button" id="close-raid-quota">取消</button>
-        <button class="button button--primary" type="submit">保存额度</button>
+        <button class="button button--primary" type="submit" id="save-raid-quota">保存额度</button>
       </div>
     </form>
   </dialog>

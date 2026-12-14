@@ -20,6 +20,11 @@ const market = window.JingheMarket?.mount();
 const toolNav = byId("tool-nav");
 const toolButtons = toolNav.querySelectorAll("button[data-tool]");
 const accountList = byId("account-list");
+const raidView = byId("raid-view");
+const accountTabs = byId("account-tabs");
+const roleTools = byId("role-tools");
+let roleToolsRef = null;
+let editingCounts = false;
 const actionDialog = byId("action-dialog");
 const backupDialog = byId("backup-dialog");
 const batchDialog = byId("batch-dialog");
@@ -38,7 +43,6 @@ const searchResults = byId("search-results");
 const searches = new Map();
 let composingSearch = false;
 const backupInput = byId("backup-input");
-const compactLayout = window.matchMedia("(max-width: 859px)");
 
 let storageNotice = "保存在此浏览器";
 let needsMigration = false;
@@ -46,7 +50,6 @@ let storageReadError = false;
 let deviceSync = null;
 let state = readState(true);
 const preferences = readPreferences();
-let settingsExpanded = !compactLayout.matches;
 let pendingAction = null;
 let toastTimer = null;
 let pendingUndo = null;
@@ -90,6 +93,9 @@ function readPreferences() {
     return [server, {
       tool,
       sort,
+      raidView: saved?.raidView === "cards" ? "cards" : "table",
+      account: typeof saved?.account === "string" ? saved.account : "",
+      compact: saved?.compact === true,
       showArchived: saved?.showArchived === true,
       filters: {
         raids: filters?.raids === "raid" ? "raid" : "all",
@@ -251,6 +257,7 @@ function currentTool() {
 }
 
 function changeTool(tool) {
+  editingCounts = false;
   preferences[state.activeServer].tool = tool;
   savePreferences();
 }
@@ -325,6 +332,8 @@ function button(label, className, data = {}) {
 
 function showToast(message, undo) {
   const toast = byId("toast");
+  const settings = byId("raid-settings");
+  if (settings.open) settings.append(toast);
   const undoButton = byId("undo-record");
   clearTimeout(toastTimer);
   pendingUndo = undo || null;
@@ -402,7 +411,8 @@ function renderOverview() {
     tasksSummary.textContent = window.JingheFeatures?.tasksSummaryText(state.servers[state.activeServer]) || "暂无清单项";
   }
   window.JingheFeatures?.refreshOverview();
-  if (currentTool() !== "raids") return;
+  renderAccountTabs();
+  if (!byId("raid-settings").open) return;
   const overview = byId("raid-overview");
   overview.hidden = !selected.characterCount;
   overview.replaceChildren(...selected.raids.map((raid) => (
@@ -413,45 +423,63 @@ function renderOverview() {
   )));
 }
 
-function renderSettingsExpansion() {
-  const toggle = byId("toggle-raid-settings");
-  toggle.textContent = settingsExpanded ? "收起设置" : "展开设置";
-  toggle.setAttribute("aria-expanded", String(settingsExpanded));
-  byId("raid-settings-content").hidden = !settingsExpanded;
+function syncQuickNav() {
+  let activeId = "quick-records";
+  if (byId("stats-dialog")?.open) activeId = "quick-stats";
+  else if (byId("market-dialog")?.open || byId("market-tools-dialog")?.open) activeId = "quick-market";
+  else if (byId("raid-settings")?.open || raidCatalogDialog.open || restoreDialog.open) activeId = "quick-settings";
+  for (const id of ["quick-records", "quick-stats", "quick-market", "quick-settings"]) {
+    const control = byId(id);
+    if (!control) continue;
+    if (id === activeId) control.setAttribute("aria-current", "page");
+    else control.removeAttribute("aria-current");
+  }
 }
 
-byId("toggle-raid-settings").addEventListener("click", () => {
-  settingsExpanded = !settingsExpanded;
-  renderSettingsExpansion();
-});
-byId("jump-to-settings").addEventListener("click", () => {
+function openRaidSettings() {
   closeMenus();
-  resetAtBoundary();
-  changeTool("raids");
-  settingsExpanded = true;
-  render();
-  byId("toggle-raid-settings").focus({ preventScroll: true });
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  byId("raid-settings").scrollIntoView({ block: "start", behavior: reducedMotion ? "instant" : "smooth" });
-});
+  if (resetAtBoundary()) render();
+  byId("raid-settings").showModal();
+  renderOverview();
+  syncQuickNav();
+}
 
-compactLayout.addEventListener("change", () => {
-  settingsExpanded = !compactLayout.matches;
-  renderSettingsExpansion();
+byId("quick-records").addEventListener("click", () => {
+  window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+  syncQuickNav();
 });
+byId("quick-stats").addEventListener("click", () => {
+  if (window.JingheFeatures?.openStatsDialog) window.JingheFeatures.openStatsDialog();
+  else byId("open-stats")?.click();
+});
+byId("quick-market").addEventListener("click", () => {
+  closeMenus();
+  byId("market-dialog").showModal();
+  syncQuickNav();
+});
+byId("close-market").addEventListener("click", () => { byId("market-dialog").close(); syncQuickNav(); });
+byId("quick-settings").addEventListener("click", openRaidSettings);
+byId("jump-to-settings")?.addEventListener("click", openRaidSettings);
+byId("close-raid-settings").addEventListener("click", () => { byId("raid-settings").close(); syncQuickNav(); });
+byId("raid-settings").addEventListener("close", () => {
+  if (byId("raid-settings").contains(byId("toast"))) document.body.append(byId("toast"));
+  syncQuickNav();
+});
+for (const dialogId of ["stats-dialog", "market-dialog", "market-tools-dialog", "raid-catalog-dialog", "raid-restore-dialog"]) {
+  byId(dialogId)?.addEventListener("close", syncQuickNav);
+}
 
 function renderSettings() {
   const server = currentServer();
   const mode = Tracker.getRaidMode(server);
   const pair = mode === "pair";
   byId("raid-mode").value = mode;
-  renderSettingsExpansion();
   byId("raid-settings-note").textContent = pair
     ? "选择本期开放的两个轮换团本。"
     : "选择要记录的副本，至少保留一个。";
-  byId("max-attempts").textContent = String(server.maxAttempts);
-  byId("decrease-attempts").disabled = server.maxAttempts <= 1;
-  byId("increase-attempts").disabled = server.maxAttempts >= 10;
+  byId("max-attempts").textContent = server.maxAttempts + " 次 · 修改";
+  byId("table-limit").textContent = "默认 " + server.maxAttempts + " 次 ▾";
+  byId("table-limit").setAttribute("aria-label", "修改本服默认上限，当前 " + server.maxAttempts + " 次");
   byId("restore-raids").disabled = !(server.serverId === "regular" ? server.accounts.length : characterTotal(server));
 
   const catalog = Tracker.getRaidCatalog(server);
@@ -477,10 +505,18 @@ function renderSettings() {
   }
 }
 
+function tableView() {
+  return currentTool() === "raids" && preferences[state.activeServer].raidView === "table";
+}
+
 function renderFilters() {
   const tool = currentTool();
   const bar = byId("filters");
   bar.hidden = !currentServer().accounts.length;
+  raidView.hidden = bar.hidden || tool !== "raids";
+  for (const control of raidView.children) {
+    control.setAttribute("aria-pressed", String(control.dataset.view === preferences[state.activeServer].raidView));
+  }
   if (bar.dataset.filterType !== tool) {
     const options = tool === "raids"
       ? [["all", "全部"], ["raid", "仅待打"]]
@@ -520,34 +556,71 @@ function entryMenu(account, zone, character, ...actions) {
   return make("details", "entry-menu", trigger, make("div", "entry-menu-items", ...actions));
 }
 
-function taskButton(label, className, data, done) {
-  const control = button("", className, data);
-  const check = make("span", "task-check", done ? "✓" : "");
-  check.setAttribute("aria-hidden", "true");
-  control.append(check, make("span", "", label));
-  control.setAttribute("aria-pressed", String(done));
+function staminaButton(account, zone, character, compact = false) {
+  const control = button("", compact ? "stamina-toggle table-check" : "stamina-toggle", {
+    ...entryData(account, zone, character), action: "stamina",
+  });
+  if (!compact) {
+    const check = make("span", "task-check", character.staminaDone ? "✓" : "");
+    check.setAttribute("aria-hidden", "true");
+    control.append(check);
+  }
+  control.append(make("span", compact ? "table-status" : "stamina-status-badge", character.staminaDone ? "已刷" : "待刷"));
+  control.setAttribute("aria-pressed", String(character.staminaDone));
+  control.setAttribute("aria-label", entryName(account, zone, character) + "体力已刷");
+  if (compact) control.disabled = Tracker.isCharacterArchived(character);
   return control;
 }
 
-function staminaButton(account, zone, character, content) {
-  const control = taskButton(content, "stamina-toggle", {
-    ...entryData(account, zone, character), action: "stamina",
-  }, character.staminaDone);
-  control.append(make("span", "stamina-status-badge", character.staminaDone ? "已刷" : "待刷"));
-  control.setAttribute("aria-label", entryName(account, zone, character) + "体力已刷");
+function characterCopyButton(field, value, label) {
+  const control = button("", "character-copy");
+  control.title = "复制" + field;
+  control.setAttribute("aria-label", control.title + " " + value);
+  const icon = make("span", "copy-icon");
+  icon.setAttribute("aria-hidden", "true");
+  const feedback = make("span", "copy-feedback");
+  feedback.setAttribute("role", "status");
+  control.append(label, icon, feedback);
+
+  let timer;
+  control.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      // 独立提示，避免替换通关后的“撤销”按钮。
+      clearTimeout(timer);
+      feedback.textContent = "已复制";
+      timer = setTimeout(() => { feedback.textContent = ""; }, 1200);
+    } catch {
+      const dialog = byId("manual-copy");
+      const input = byId("manual-copy-value");
+      byId("manual-copy-title").textContent = control.title;
+      input.value = value;
+      if (!dialog.open) dialog.showModal();
+      input.focus();
+      input.select();
+    }
+  });
   return control;
 }
 
 function characterIdentity(character, includeMeta = true) {
+  const match = /^(.+?)\s*(?:\((\d{6,})\)|（(\d{6,})）)$/.exec(character.name);
+  const name = match ? match[1] : character.name;
+  const uid = match && (match[2] || match[3]);
   const identity = make("span", "character-identity",
-    make("span", "character-avatar", nameBadge(character.name, "角")),
-    make("strong", "character-name", character.name)
+    make("span", "character-avatar", nameBadge(name, "角")),
+    characterCopyButton("角色名", name, make("strong", "character-name", name))
   );
   const profile = [
     character.level && "等级 " + character.level,
     character.power && "战力 " + character.power,
   ].filter(Boolean);
-  if (profile.length) identity.append(make("small", "character-details", profile.join(" · ")));
+  if (uid || profile.length) {
+    const details = make("small", "character-details");
+    if (uid) details.append(characterCopyButton("UID", uid, make("span", "character-uid", "UID " + uid)));
+    if (profile.length) details.append(make("span", "", profile.join(" · ")));
+    identity.append(details);
+  }
   if (!includeMeta) return identity;
   const hasBadges = Boolean(character.job || character.tags?.length || character.archived);
   if (!hasBadges && !character.note) return identity;
@@ -565,10 +638,15 @@ function characterIdentity(character, includeMeta = true) {
   return block;
 }
 
-function characterActions(account, zone, character, charIndex, totalChars) {
+function characterActions(account, zone, character) {
+  const charIndex = zone.characters.findIndex((item) => item.id === character.id);
+  const totalChars = zone.characters.length;
   const actions = [
     entryButton("编辑资料", "edit-character", account, zone, character),
   ];
+  if (state.activeServer === "regular" && currentTool() === "raids" && !Tracker.getCharacterRaidQuota(character)) {
+    actions.push(entryButton("设置角色额度", "edit-character-quota", account, zone, character));
+  }
   if (preferences[state.activeServer].sort === "default" && totalChars > 1) {
     if (charIndex > 0) actions.push(entryButton("上移", "move-character-up", account, zone, character));
     if (charIndex < totalChars - 1) actions.push(entryButton("下移", "move-character-down", account, zone, character));
@@ -577,7 +655,7 @@ function characterActions(account, zone, character, charIndex, totalChars) {
     actions.push(entryButton("移动区服", "move-character", account, zone, character));
   }
   actions.push(entryButton("删除", "delete-character", account, zone, character));
-  return make("div", "character-actions", entryMenu(account, zone, character, ...actions));
+  return actions;
 }
 
 function raidCanRecord(account, character, raid) {
@@ -587,28 +665,39 @@ function raidCanRecord(account, character, raid) {
   );
 }
 
-function renderRaidAvailability(entry, account, character, raid) {
+function raidAvailability(account, character, raid) {
   const ignored = Tracker.isRaidIgnored(character, raid.name);
-  const archived = Tracker.isCharacterArchived(character);
   const blockers = Tracker.raidClearBlockers(account, character, raid);
-  const record = entry.querySelector(".raid-toggle");
-  const label = entry.querySelector(".raid-record-label");
-  const notice = entry.querySelector(".raid-blockers");
-  entry.classList.toggle("is-ignored", ignored);
-  if (label) label.textContent = ignored ? "已忽略" : "记 1 次";
-  record.disabled = blockers.length > 0 || ignored || archived;
-  notice.hidden = !blockers.length;
-  notice.textContent = blockers.length ? blockers.map((limit) => RAID_LIMIT_LABELS[limit]).join("、") + "额度已用完" : "";
-  record.title = ignored ? "该角色已忽略此团本，可在编辑资料中恢复" : notice.textContent;
+  const limitNotice = blockers.length ? blockers.map((key) => RAID_LIMIT_LABELS[key]).join("、") + "额度已用完" : "";
+  const reason = ignored ? "该角色已忽略此团本，可在编辑资料中恢复"
+    : Tracker.isCharacterArchived(character) ? "已归档" : limitNotice;
+  return { ignored, limitNotice, reason };
 }
 
-function renderRaid(account, zone, character, raid, defaultMaximum) {
+function renderRaidAvailability(entry, account, character, raid) {
+  const { ignored, limitNotice, reason } = raidAvailability(account, character, raid);
+  const record = entry.querySelector(".raid-toggle");
+  const notice = entry.querySelector(".raid-blockers");
+  entry.classList.toggle("is-ignored", ignored);
+  if (record) {
+    record.querySelector(".raid-record-label").textContent = ignored ? "已忽略" : "记 1 次";
+    record.disabled = Boolean(reason);
+    record.title = reason;
+  }
+  notice.hidden = !limitNotice;
+  notice.textContent = limitNotice;
+}
+
+function renderRaid(account, zone, character, raid, defaultMaximum, adjustOnly = false) {
   const maxAttempts = Tracker.raidLimit(defaultMaximum, raid);
   const data = { ...entryData(account, zone, character), raid: raid.name };
   const label = entryName(account, zone, character) + " " + raid.name;
-  const record = button("", "raid-toggle", { ...data, action: "raid" });
-  record.append(make("span", "raid-name", raid.name), make("small", "raid-record-label", "记 1 次"));
-  record.setAttribute("aria-label", label + " 记录通关 1 次");
+  const name = make("span", "raid-name", raid.name);
+  const record = adjustOnly ? name : button("", "raid-toggle", { ...data, action: "raid" });
+  if (!adjustOnly) {
+    record.append(name, make("small", "raid-record-label", "记 1 次"));
+    record.setAttribute("aria-label", label + " 记录通关 1 次");
+  }
 
   const input = make("input", "");
   input.type = "number";
@@ -628,13 +717,10 @@ function renderRaid(account, zone, character, raid, defaultMaximum) {
   plus.setAttribute("aria-label", label + " 增加一次剩余次数");
   minus.title = plus.title = "手工校正角色单本余额";
 
-  const denominator = state.activeServer === "regular"
-    ? button("/ " + maxAttempts, "role-raid-limit", { ...data, action: "edit-raid-quota" })
-    : make("span", "", "/ " + maxAttempts);
-  if (denominator instanceof HTMLButtonElement) {
-    denominator.title = "设置角色单本额度";
-    denominator.setAttribute("aria-label", label + " 设置单本额度，上限 " + maxAttempts);
-  }
+  const denominator = button("/ " + maxAttempts, "role-raid-limit", { ...data, action: "edit-raid-quota" });
+  denominator.title = "修改剩余次数和上限";
+  denominator.setAttribute("aria-label", label + " 修改次数，上限 " + maxAttempts);
+  denominator.setAttribute("aria-haspopup", "dialog");
   const details = make("div", "raid-record-details");
   const count = Tracker.getRaidClears(raid).length;
   if (count) {
@@ -652,28 +738,97 @@ function renderRaid(account, zone, character, raid, defaultMaximum) {
   return entry;
 }
 
+function characterQuotaButton(account, zone, character, quota) {
+  const edit = entryButton("总奖励", "edit-character-quota", account, zone, character);
+  edit.className = "button button--quiet character-reward-quota";
+  edit.append(quotaValue(quota));
+  edit.setAttribute("aria-label", entryName(account, zone, character) + " 设置角色总奖励额度，剩余 "
+    + quota.remaining + " 次，上限 " + quota.maxAttempts);
+  return edit;
+}
+
 function renderCharacter(account, zone, character, maxAttempts) {
-  const realIndex = zone.characters.findIndex((item) => item.id === character.id);
-  const actions = characterActions(account, zone, character, realIndex, zone.characters.length);
+  const actions = make("div", "character-actions",
+    entryMenu(account, zone, character, ...characterActions(account, zone, character)));
   const tone = "character-tone-" + toneIndex(character.id, 8);
   const archivedClass = character.archived ? " is-archived" : "";
   if (currentTool() === "stamina") {
-    return make("div", "stamina-row " + tone + archivedClass, staminaButton(account, zone, character, characterIdentity(character, true)), actions);
+    return make("div", "stamina-row " + tone + archivedClass,
+      characterIdentity(character), staminaButton(account, zone, character), actions);
   }
-  if (state.activeServer === "regular") {
-    const quota = Tracker.getCharacterRaidQuota(character);
-    const edit = entryButton("角色总奖励", "edit-character-quota", account, zone, character);
-    edit.className = "button button--quiet character-reward-quota";
-    edit.append(quotaValue(quota));
-    edit.setAttribute("aria-label", entryName(account, zone, character) + " 设置角色总奖励额度"
-      + (quota ? "，剩余 " + quota.remaining + " 次，上限 " + quota.maxAttempts : "，未设置"));
-    actions.prepend(edit);
-  }
+  const quota = Tracker.getCharacterRaidQuota(character);
+  if (state.activeServer === "regular" && quota) actions.prepend(characterQuotaButton(account, zone, character, quota));
   return make("div", "character-card " + tone + archivedClass,
     make("div", "character-header", characterIdentity(character, true), actions),
     make("div", "raid-list", ...character.raids.map((raid) => renderRaid(account, zone, character, raid, maxAttempts)))
   );
 }
+
+function tableRaidCell(account, zone, character, raid, maxAttempts) {
+  if (!raid) return make("td", "raid-filtered", "—");
+  const max = Tracker.raidLimit(maxAttempts, raid);
+  const count = Tracker.getRaidClears(raid).length;
+  const { ignored, limitNotice, reason } = raidAvailability(account, character, raid);
+  const record = button("", "raid-toggle table-record", {
+    ...entryData(account, zone, character), action: editingCounts ? "edit-raid-quota" : "raid", raid: raid.name,
+  });
+  record.disabled = !editingCounts && Boolean(reason);
+  record.title = editingCounts ? "修改剩余次数和上限" : reason || "记录通关 1 次";
+  if (editingCounts) record.setAttribute("aria-haspopup", "dialog");
+  record.setAttribute("aria-label", entryName(account, zone, character) + " " + raid.name
+    + " 剩余 " + raid.remaining + " / " + max + "，今日 " + count + " 次，" + record.title);
+  if (ignored && !editingCounts) {
+    record.append("已忽略");
+  } else {
+    record.append(make("span", "table-balance", String(raid.remaining), make("small", "", " / " + max)));
+    if (count) record.append(make("small", "table-today", "今日 " + count + " 次"));
+    if (raid.remaining && limitNotice) record.append(make("small", "table-blocked", "额度用尽"));
+  }
+  return make("td", "", record);
+}
+
+function renderRaidTable(account, zone, characters, maxAttempts) {
+  // 搜索和“仅待打”可能让每行只剩下不同的副本，列顺序始终跟随当前服。
+  const visible = new Set(characters.flatMap((character) => character.raids.map((raid) => raid.name)));
+  const names = currentServer().activeRaids.filter((name) => visible.has(name));
+  const header = make("tr", "", make("th", "table-role", "角色"),
+    ...names.map((name) => make("th", "", name)),
+    make("th", "table-stamina", "体力"), make("th", "table-more", "更多"));
+  for (const cell of header.cells) cell.scope = "col";
+  const body = make("tbody", "");
+  for (const character of characters) {
+    const identity = make("th", "table-role", characterIdentity(character));
+    identity.scope = "row";
+    const quota = Tracker.getCharacterRaidQuota(character);
+    if (state.activeServer === "regular" && quota) identity.append(characterQuotaButton(account, zone, character, quota));
+    const stamina = staminaButton(account, zone, character, true);
+    const more = button("⋯", "menu-trigger", { ...entryData(account, zone, character), action: "role-tools" });
+    more.setAttribute("aria-label", entryName(account, zone, character) + " 更多操作");
+    more.setAttribute("aria-haspopup", "dialog");
+    const raids = new Map(character.raids.map((raid) => [raid.name, raid]));
+    body.append(make("tr", "character-tone-" + toneIndex(character.id, 8) + (character.archived ? " is-archived" : ""),
+      identity, ...names.map((name) => tableRaidCell(account, zone, character, raids.get(name), maxAttempts)),
+      make("td", "", stamina), make("td", "", more)));
+  }
+  const table = make("table", "raid-table", make("thead", "", header), body);
+  table.style.setProperty("--raid-columns", String(names.length));
+  table.setAttribute("aria-label", zone.name + " 副本剩余次数与体力");
+  return make("div", "raid-table-wrap", table);
+}
+
+function renderRoleTools() {
+  const { server, account, zone, character } = records(roleToolsRef);
+  if (!character || roleToolsRef.server !== state.activeServer) {
+    roleTools.close();
+    return;
+  }
+  byId("role-tools-title").replaceChildren(characterIdentity(character, false));
+  byId("role-tools-raids").replaceChildren(...character.raids.map((raid) =>
+    renderRaid(account, zone, character, raid, server.maxAttempts, true)));
+  byId("role-tools-actions").replaceChildren(...characterActions(account, zone, character));
+}
+
+byId("close-role-tools").addEventListener("click", () => roleTools.close());
 
 function renderZone(account, zone, characters, maxAttempts) {
   const header = make("div", "zone-header",
@@ -683,17 +838,19 @@ function renderZone(account, zone, characters, maxAttempts) {
       make("small", "", zone.characters.length + " 个角色")
     ),
     make("div", "zone-actions",
-      entryButton("＋ 添加角色", "add-character", account, zone),
       entryMenu(account, zone, null,
+        entryButton("＋ 添加角色", "add-character", account, zone),
         entryButton("改名", "rename-zone", account, zone),
         entryButton("删除", "delete-zone", account, zone)
       )
     )
   );
-  const list = make("div", currentTool() === "stamina" ? "stamina-list" : "character-list",
-    ...characters.map((character) => renderCharacter(account, zone, character, maxAttempts))
-  );
-  if (!characters.length) list.append(make("p", "account-note", "添加角色后即可记录进度。"));
+  const list = tableView() && characters.length
+    ? renderRaidTable(account, zone, characters, maxAttempts)
+    : make("div", currentTool() === "stamina" ? "stamina-list" : "character-list",
+      ...characters.map((character) => renderCharacter(account, zone, character, maxAttempts))
+    );
+  if (!characters.length) list.append(entryButton("＋ 添加角色", "add-character", account, zone));
   const card = make("section", "zone-card", header, list);
   card.dataset.zone = zone.id;
   card.setAttribute("aria-label", "区服 " + zone.name);
@@ -715,32 +872,32 @@ function accountProgress(account, collapsed) {
 }
 
 function quotaValue(quota) {
-  const value = make("strong", "account-raid-quota-value", quota ? quota.remaining + " / " + quota.maxAttempts : "未设置");
-  if (quota) {
-    value.title = "剩余 " + quota.remaining + " 次，上限 " + quota.maxAttempts + " 次";
-    value.dataset.empty = String(quota.remaining === 0);
-  }
+  const value = make("strong", "account-raid-quota-value", quota.remaining + " / " + quota.maxAttempts);
+  value.title = "剩余 " + quota.remaining + " 次，上限 " + quota.maxAttempts + " 次";
+  value.dataset.empty = String(quota.remaining === 0);
   return value;
 }
 
-function accountRaidQuotas(account, server) {
-  const edit = entryButton("设置额度", "edit-raid-quota", account);
-  edit.className = "button button--secondary";
-  const names = new Set([...server.activeRaids, ...account.raidQuota.raids.map(({ name }) => name)]);
-  const items = Array.from(names, (name) => make(
-    "li", "account-raid-quota-item", make("span", "", name), quotaValue(Tracker.getAccountRaidQuota(account, name))
-  ));
-  return make("div", "account-raid-quotas",
-    make("div", "account-raid-quota-head",
-      make("div", "account-raid-quota-total", make("span", "", "账号团本总奖励次数"), quotaValue(Tracker.getAccountRaidQuota(account))),
-      edit
-    ),
-    make("ul", "account-raid-quota-list", ...items)
-  );
+function accountQuotaButton(account) {
+  const total = Tracker.getAccountRaidQuota(account);
+  const edit = button("", "button button--quiet account-quota-inline", { ...entryData(account), action: "edit-raid-quota" });
+  const icon = make("span", "quota-edit-icon", "✎");
+  icon.setAttribute("aria-hidden", "true");
+  edit.append(make("span", "", "总奖励"), icon, quotaValue(total));
+  edit.title = "点击设置账号团本额度";
+  edit.setAttribute("aria-label", entryName(account) + " 设置额度，团本总奖励剩余 " + total.remaining + " 次，上限 " + total.maxAttempts);
+  return edit;
 }
 
-function renderAccount(account, zones, maxAttempts, index, searching) {
-  const collapsed = !searching && preferences[state.activeServer].collapsed.includes(account.id);
+function accountRaidQuotas(account) {
+  const items = account.raidQuota.raids.map((quota) => make(
+    "li", "account-raid-quota-item", make("span", "", quota.name), quotaValue(quota)
+  ));
+  return make("div", "account-raid-quotas", make("ul", "account-raid-quota-list", ...items));
+}
+
+function renderAccount(account, zones, maxAttempts, index, searching, singleScope = false) {
+  const collapsed = !searching && !singleScope && preferences[state.activeServer].collapsed.includes(account.id);
   const heading = button("", "account-heading account-fold", { ...entryData(account), action: "toggle-account" });
   const contentId = "account-content-" + index;
   const indicator = make("span", "fold-indicator");
@@ -755,10 +912,10 @@ function renderAccount(account, zones, maxAttempts, index, searching) {
   );
   heading.setAttribute("aria-expanded", String(!collapsed));
   heading.setAttribute("aria-controls", contentId);
-  heading.disabled = Boolean(searching);
+  heading.disabled = Boolean(searching || singleScope);
   const batch = entryButton("批量记录", "open-batch", account);
   batch.disabled = !account.zones.some((zone) => zone.characters.length);
-  const more = [entryButton("改名", "rename-account", account)];
+  const more = [entryButton("＋ 添加区服", "add-zone", account), entryButton("改名", "rename-account", account)];
   const accounts = currentServer().accounts;
   const accountPos = accounts.findIndex((item) => item.id === account.id);
   if (accounts.length > 1) {
@@ -775,22 +932,23 @@ function renderAccount(account, zones, maxAttempts, index, searching) {
   more.push(entryButton("删除", "delete-account", account));
   const header = make("div", "account-header", heading,
     make("div", "account-actions",
-      entryButton("＋ 添加区服", "add-zone", account),
       batch,
       entryMenu(account, null, null, ...more)
     )
   );
-  const content = make("div", "account-content",
-    ...zones.map(({ zone, characters }) => renderZone(account, zone, characters, maxAttempts))
-  );
-  if (!zones.length) content.append(make("p", "account-note", "添加区服后即可管理角色。"));
+  const content = make("div", "account-content");
+  if (!collapsed) {
+    for (const { zone, characters } of zones) content.append(renderZone(account, zone, characters, maxAttempts));
+    if (!zones.length) content.append(entryButton("＋ 添加区服", "add-zone", account));
+  }
   content.id = contentId;
   content.hidden = collapsed;
-  const card = make("article", "account-card account-tone-" + (index % 6), header);
+  const card = make("article", "account-card account-tone-" + (accountPos % 6), header);
   card.dataset.account = account.id;
   card.dataset.toneIndex = String(index % 6);
   if (state.activeServer === "regular" && currentTool() === "raids") {
-    card.append(accountRaidQuotas(account, currentServer()));
+    heading.after(accountQuotaButton(account));
+    if (!collapsed && account.raidQuota.raids.length) card.append(accountRaidQuotas(account));
   }
   card.append(content);
   card.setAttribute("aria-label", "账号 " + account.name);
@@ -831,12 +989,145 @@ function serverHasArchived(server) {
   return server.accounts.some((account) => account.zones.some((zone) => zone.characters.some(Tracker.isCharacterArchived)));
 }
 
+const phoneToolbar = window.matchMedia("(max-width: 700px)");
+function placeDisplayOptions() {
+  const menu = byId("display-options");
+  const options = [byId("role-sort"), raidView, byId("toggle-archived")];
+  menu.open = false;
+  menu.hidden = !phoneToolbar.matches;
+  searchInput.placeholder = phoneToolbar.matches ? "角色名或 UID" : "全服搜索角色、UID、账号";
+  if (phoneToolbar.matches) {
+    byId("display-items").append(...options, byId("toggle-profile"));
+  } else {
+    menu.before(...options);
+    byId("fold-all").after(byId("toggle-profile"));
+  }
+}
+phoneToolbar.addEventListener("change", placeDisplayOptions);
+placeDisplayOptions();
+
+function accountScope() {
+  if (currentSearch()) return null;
+  const prefs = preferences[state.activeServer];
+  return currentServer().accounts.find((account) => account.id === prefs.account);
+}
+
+function updateAccountTabsOverflow() {
+  const picker = byId("account-picker");
+  if (!picker || picker.hidden) return;
+  const maxScroll = accountTabs.scrollWidth - accountTabs.clientWidth;
+  picker.dataset.overflowLeft = String(maxScroll > 4 && accountTabs.scrollLeft > 4);
+  picker.dataset.overflowRight = String(maxScroll > 4 && accountTabs.scrollLeft < maxScroll - 4);
+}
+
+function hasCollapsedAccounts(server, prefs) {
+  return server.accounts.some(({ id }) => prefs.collapsed.includes(id));
+}
+
+function renderAccountTabs() {
+  const { accounts } = currentServer();
+  const hidden = currentTool() === "tasks" || !accounts.length;
+  byId("account-picker").hidden = hidden;
+  if (hidden) return;
+  byId("account-count").textContent = String(accounts.length);
+  const focused = accountTabs.contains(document.activeElement) ? document.activeElement.dataset.pick : null;
+  const all = button("全部账号", "account-tab", { pick: "" });
+  const staminaTool = currentTool() === "stamina";
+  const tabs = accounts.map((account, index) => {
+    const tab = button("", "account-tab account-tone-" + index % 6, { pick: account.id });
+    const roles = account.zones.flatMap((zone) => zone.characters).filter((c) => !Tracker.isCharacterArchived(c));
+    const pending = roles.reduce((sum, c) => sum + characterPendingCount(account, c, currentTool()), 0);
+    const badge = make("span", "tab-pending");
+    if (pending) {
+      badge.dataset.done = "false";
+      badge.append(make("span", "tab-pending-prefix", staminaTool ? "待刷 " : "待打 "), make("span", "tab-pending-count", String(pending)));
+    } else if (roles.length) {
+      badge.dataset.done = "true";
+      const check = make("span", "tab-pending-check", "✓");
+      check.setAttribute("aria-hidden", "true");
+      badge.append(make("span", "tab-pending-prefix", staminaTool ? "已刷完" : "无待打"), check);
+    }
+    tab.append(make("span", "account-avatar", nameBadge(account.name, "号")),
+      make("span", "tab-copy", make("strong", "", account.name), make("small", "", roles.length + " 个角色")),
+      badge);
+    tab.title = account.name;
+    return tab;
+  });
+  const previous = accountTabs.querySelector("[aria-pressed=true]")?.dataset.pick ?? null;
+  accountTabs.replaceChildren(all, ...tabs);
+  markActiveAccount(previous);
+  updateAccountTabsOverflow();
+  if (focused !== null) [all, ...tabs].find((tab) => tab.dataset.pick === focused)?.focus({ preventScroll: true });
+}
+
+function markActiveAccount(previous = accountTabs.querySelector("[aria-pressed=true]")?.dataset.pick) {
+  const selected = accountScope()?.id || "";
+  let active;
+  for (const tab of accountTabs.children) {
+    tab.setAttribute("aria-pressed", String(tab.dataset.pick === selected));
+    if (tab.dataset.pick === selected) active = tab;
+  }
+  if (!active || selected === previous) return;
+  // 只滚动账号选择区，不改变整页的阅读位置。
+  const { offsetLeft: x, offsetTop: y, offsetWidth: w, offsetHeight: h } = active;
+  if (x < accountTabs.scrollLeft) accountTabs.scrollLeft = x;
+  else if (x + w > accountTabs.scrollLeft + accountTabs.clientWidth) accountTabs.scrollLeft = x + w - accountTabs.clientWidth;
+  if (y < accountTabs.scrollTop) accountTabs.scrollTop = y;
+  else if (y + h > accountTabs.scrollTop + accountTabs.clientHeight) accountTabs.scrollTop = y + h - accountTabs.clientHeight;
+  updateAccountTabsOverflow();
+}
+
+accountTabs.addEventListener("scroll", updateAccountTabsOverflow, { passive: true });
+window.addEventListener("resize", updateAccountTabsOverflow, { passive: true });
+
+accountTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-pick]");
+  if (!tab) return;
+  const prefs = preferences[state.activeServer];
+  prefs.account = tab.dataset.pick;
+  searches.delete(state.activeServer);
+  searchInput.value = "";
+  if (prefs.account) setCollapsed(prefs.account, false);
+  else savePreferences();
+  if (resetAtBoundary()) render();
+  else renderAccounts();
+  window.scrollTo({ top: 0, behavior: "instant" });
+});
+
+byId("fold-all").addEventListener("click", () => {
+  const server = currentServer();
+  const prefs = preferences[state.activeServer];
+  prefs.collapsed = hasCollapsedAccounts(server, prefs) ? [] : server.accounts.map(({ id }) => id);
+  savePreferences();
+  renderAccounts();
+});
+
+byId("toggle-profile").addEventListener("click", () => {
+  const prefs = preferences[state.activeServer];
+  prefs.compact = !prefs.compact;
+  savePreferences();
+  renderAccounts();
+});
+
+byId("roster-actions").addEventListener("click", (event) => {
+  if (event.target.closest("button")) byId("roster-actions").open = false;
+});
+
 function renderAccounts() {
   const server = currentServer();
   const prefs = preferences[state.activeServer];
   const filter = currentFilter();
   const term = currentSearch();
   const stamina = currentTool() === "stamina";
+  const scope = accountScope();
+  markActiveAccount();
+  byId("accounts-title").textContent = term ? "全服搜索" : scope?.name || "账号与角色";
+  byId("fold-all").hidden = Boolean(term || scope || server.accounts.length < 2);
+  byId("fold-all").textContent = hasCollapsedAccounts(server, prefs) ? "全部展开" : "全部折叠";
+  byId("toggle-profile").hidden = !server.accounts.length;
+  byId("toggle-profile").setAttribute("aria-pressed", String(prefs.compact));
+  byId("toggle-profile").textContent = prefs.compact ? "显示详情" : "精简显示";
+  accountList.classList.toggle("compact-profiles", prefs.compact);
   const hasArchived = serverHasArchived(server);
   const archivedBtn = byId("toggle-archived");
   if (archivedBtn) {
@@ -861,7 +1152,7 @@ function renderAccounts() {
   );
   const cards = [];
   let matchingCharacters = 0;
-  for (const account of server.accounts) {
+  for (const account of scope ? [scope] : server.accounts) {
     const accountMatches = matches(account.name);
     const zones = account.zones.flatMap((zone) => {
       const zoneMatches = accountMatches || matches(zone.name);
@@ -882,13 +1173,13 @@ function renderAccounts() {
       return characters.length || (filter === "all" && zoneMatches) ? [{ zone, characters }] : [];
     });
     if (zones.length || (filter === "all" && accountMatches)) {
-      cards.push(renderAccount(account, zones, server.maxAttempts, cards.length, Boolean(term)));
+      cards.push(renderAccount(account, zones, server.maxAttempts, cards.length, Boolean(term), Boolean(scope)));
     }
   }
   if (!cards.length) {
     let title = "还没有账号";
     if (server.accounts.length) {
-      title = characterTotal(server) === 0 ? "还没有角色"
+      title = characterTotal(scope ? { accounts: [scope] } : server) === 0 ? "还没有角色"
         : filter === "stamina" ? "没有待刷体力的角色" : "没有待打的副本";
     }
     if (term) title = "没有找到匹配的记录";
@@ -898,10 +1189,14 @@ function renderAccounts() {
       : "添加账号后，按区服管理角色、副本和体力。";
     cards.push(make("div", "empty-state", make("strong", "empty-title", title), make("p", "", hint)));
   }
-  const results = term && !searchInput.hidden ? "匹配 " + matchingCharacters + " 个角色" : "";
+  const results = term && !searchInput.hidden ? "全服匹配 " + matchingCharacters + " 个角色" : "";
   searchResults.hidden = !results;
   if (searchResults.textContent !== results) searchResults.textContent = results;
   byId("reset-daily").disabled = !characterTotal(server);
+  byId("table-hint").hidden = !tableView() || !server.accounts.length;
+  byId("table-instruction").textContent = editingCounts ? "点数字改剩余和上限" : "点数字记 1 次通关";
+  byId("edit-counts").textContent = editingCounts ? "完成修改" : "修改次数";
+  byId("edit-counts").setAttribute("aria-pressed", String(editingCounts));
   accountList.replaceChildren(...cards);
 }
 
@@ -919,9 +1214,7 @@ function render() {
   const tool = currentTool();
   const search = searches.get(state.activeServer) || "";
   if (!composingSearch && searchInput.value !== search) searchInput.value = search;
-  const searchLabel = tool === "stamina" ? "搜索账号、区服或角色" : "搜索账号、区服、角色或团本";
-  searchInput.placeholder = searchLabel;
-  searchInput.setAttribute("aria-label", searchLabel);
+  searchInput.setAttribute("aria-label", "全服搜索角色、UID、账号、区服或团本");
   document.body.dataset.server = state.activeServer;
   document.body.dataset.tool = tool;
   market?.selectServer(state.activeServer);
@@ -939,16 +1232,16 @@ function render() {
     : tool === "tasks"
       ? "每日项目 06:00 重置 · 每周项目周一 06:00 重置"
       : "北京时间 06:00 重置今日已打标记，保留副本剩余次数";
-  byId("raid-settings").hidden = tool !== "raids";
   const workToolbar = byId("work-toolbar");
   const customTasksPanel = byId("custom-tasks-panel");
   if (workToolbar) workToolbar.hidden = tool === "tasks";
   accountList.hidden = tool === "tasks";
+  if (tool === "tasks") byId("table-hint").hidden = true;
   if (customTasksPanel) customTasksPanel.hidden = tool !== "tasks";
   renderStorageStatus();
 
   renderOverview();
-  if (tool === "raids") renderSettings();
+  renderSettings();
   if (tool === "tasks") {
     byId("reset-daily").disabled = !characterTotal(currentServer());
     window.JingheFeatures?.renderTasksPanel();
@@ -959,6 +1252,7 @@ function render() {
   if (raidCatalogDialog.open) renderRaidCatalog();
   if (restoreDialog.open) renderRaidRestorePreview();
   if (raidClearsDialog.open) renderRaidClearsDialog();
+  if (roleTools.open) renderRoleTools();
 
   if (focused instanceof HTMLSelectElement && !focused.isConnected && focused.dataset.slot !== undefined) {
     const replacement = Array.from(byId("raid-controls").querySelectorAll("select"))
@@ -968,7 +1262,8 @@ function render() {
   if (focused instanceof HTMLElement && !focused.isConnected && focused.matches("button, summary[data-menu]")) {
     const data = Object.entries(focused.dataset);
     if (data.length) {
-      const replacement = Array.from(document.querySelectorAll("button[data-action], button[data-filter], summary[data-menu]"))
+      const scope = roleTools.open ? roleTools : document;
+      const replacement = Array.from(scope.querySelectorAll("button[data-action], button[data-filter], summary[data-menu]"))
         .find((control) => data.every(([key, value]) => control.dataset[key] === value));
       if (replacement && !replacement.matches(":disabled") && !replacement.closest("[hidden]")) {
         replacement.focus({ preventScroll: true });
@@ -1053,6 +1348,7 @@ for (const control of document.querySelectorAll("[data-select-server]")) {
     if (server !== state.activeServer) {
       if (composingSearch) searchInput.blur();
       composingSearch = false;
+      editingCounts = false;
       state.activeServer = server;
       render();
     } else if (reset) {
@@ -1073,6 +1369,16 @@ for (const control of toolButtons) {
     }
   });
 }
+
+raidView.addEventListener("click", (event) => {
+  const view = event.target.closest("button[data-view]")?.dataset.view;
+  if (!view || view === preferences[state.activeServer].raidView) return;
+  editingCounts = false;
+  preferences[state.activeServer].raidView = view;
+  savePreferences();
+  resetAtBoundary();
+  render();
+});
 
 byId("filters").addEventListener("click", (event) => {
   const filter = event.target.closest("button[data-filter]")?.dataset.filter;
@@ -1228,15 +1534,32 @@ byId("raid-catalog-list").addEventListener("click", (event) => {
   });
 });
 
-function changeAttempts(delta) {
-  editRecord(() => {
-    const server = currentServer();
-    state.servers[state.activeServer] = Tracker.setMaxAttempts(server, server.maxAttempts + delta);
-  });
+byId("edit-counts").addEventListener("click", () => {
+  editingCounts = !editingCounts;
+  if (resetAtBoundary()) render();
+  else renderAccounts();
+});
+
+function openDefaultLimit() {
+  const serverId = state.activeServer;
+  const current = currentServer().maxAttempts;
+  openAction(Tracker.getServerDef(serverId).label + " · 默认次数上限",
+    "适用于本服所有跟随默认上限的角色团本。调低时只削减超出上限的剩余次数，调高不会自动补满。单独设置的上限不变。", {
+      choiceLabel: "每个角色每个团本的上限",
+      choices: Array.from({ length: 10 }, (_, i) => [String(i + 1), (i + 1) + " 次"]),
+      confirmLabel: "保存上限",
+    }, (_, value) => {
+      const limit = Number(value);
+      if (limit === current) return;
+      editRecord(() => {
+        state.servers[serverId] = Tracker.setMaxAttempts(state.servers[serverId], limit);
+      }, "本服默认上限已改为 " + limit + " 次");
+    });
+  byId("action-choice").value = String(current);
 }
 
-byId("increase-attempts").addEventListener("click", () => changeAttempts(1));
-byId("decrease-attempts").addEventListener("click", () => changeAttempts(-1));
+byId("max-attempts").addEventListener("click", openDefaultLimit);
+byId("table-limit").addEventListener("click", openDefaultLimit);
 
 function raidRestorePlan() {
   const current = state.servers[restoreServerId];
@@ -1389,7 +1712,11 @@ byId("add-account").addEventListener("click", () => {
       return;
     }
     changeFilter("all");
-    editRecord(() => state.servers[serverId].accounts.push(Tracker.createAccount(name, serverId)), "账号已添加");
+    const account = Tracker.createAccount(name, serverId);
+    searches.delete(serverId);
+    preferences[serverId].account = account.id;
+    savePreferences();
+    editRecord(() => state.servers[serverId].accounts.push(account), "账号已添加");
   });
 });
 
@@ -1423,9 +1750,13 @@ function recordProgress(ref, record, sourceControl = null) {
             const list = zone.characters.filter((item) => prefs.showArchived || !Tracker.isCharacterArchived(item));
             return { zone, characters: sortCharacters(account, list, prefs.sort, currentTool()) };
           });
-          const nextCard = renderAccount(account, zones, server.maxAttempts, toneIndexValue, false);
+          const nextCard = renderAccount(account, zones, server.maxAttempts, toneIndexValue, false, Boolean(accountScope()));
           const wasFocused = sourceControl && document.activeElement === sourceControl;
+          const offsets = Array.from(oldCard.querySelectorAll(".raid-table-wrap"), (table) => table.scrollLeft);
           oldCard.replaceWith(nextCard);
+          nextCard.querySelectorAll(".raid-table-wrap").forEach((table, i) => {
+            table.scrollLeft = offsets[i] || 0;
+          });
           if (wasFocused) {
             const replacement = Array.from(nextCard.querySelectorAll("button[data-action='raid']"))
               .find((btn) => btn.dataset.zone === ref.zone && btn.dataset.character === ref.character && btn.dataset.raid === ref.raid);
@@ -1445,7 +1776,7 @@ function recordProgress(ref, record, sourceControl = null) {
         sourceControl.setAttribute("aria-pressed", String(staminaDone));
         const check = sourceControl.querySelector(".task-check");
         if (check) check.textContent = staminaDone ? "✓" : "";
-        const badge = sourceControl.querySelector(".stamina-status-badge");
+        const badge = sourceControl.querySelector(".stamina-status-badge, .table-status");
         if (badge) badge.textContent = staminaDone ? "已刷" : "待刷";
         renderOverview();
       } : undefined,
@@ -1545,7 +1876,7 @@ function quotaEditRow(name, label, quota, fallback = "") {
 
 function openRaidQuota(ref, { server, account, character, raid }) {
   const characterTotal = ref.action === "edit-character-quota";
-  if (server.serverId !== "regular" || (ref.raid && !raid) || (characterTotal && !character)) return;
+  if ((!raid && server.serverId !== "regular") || (ref.raid && !raid) || (characterTotal && !character)) return;
   quotaContext = ref;
   byId("raid-quota-error").hidden = true;
   let title;
@@ -1556,9 +1887,46 @@ function openRaidQuota(ref, { server, account, character, raid }) {
     description = "角色「" + character.name + "」的所有团本共享这项额度。只填上限按满额保存。两项留空可取消。";
     rows = [quotaEditRow("character-total", "角色总奖励次数", Tracker.getCharacterRaidQuota(character), "例如 30")];
   } else if (raid) {
-    title = "角色单本额度";
-    description = "角色「" + character.name + "」。上限留空时使用常规服的角色单本默认上限。";
-    rows = [quotaEditRow(raid.name, raid.name, raid, String(Tracker.raidLimit(server)))];
+    title = "修改团本次数";
+    description = "角色「" + character.name + "」。上限留空跟随本服默认值（" + server.maxAttempts
+      + " 次）。校正不计通关，也不扣其他额度。";
+    const row = quotaEditRow(raid.name, raid.name, raid, String(server.maxAttempts));
+    const remaining = row.querySelector("[data-quota-field='remaining']");
+    const limit = row.querySelector("[data-quota-field='maxAttempts']");
+    remaining.required = true;
+    const shortcuts = make("div", "count-shortcuts");
+    const follow = button("跟随默认", "button button--quiet");
+    follow.addEventListener("click", () => {
+      limit.value = "";
+      updateChoices();
+    });
+    function updateChoices() {
+      const max = limit.value === "" ? server.maxAttempts : limit.valueAsNumber;
+      const choices = [];
+      if (Number.isInteger(max) && max >= 1 && max <= 10) {
+        for (let i = 0; i <= max; i++) {
+          const choice = button(String(i), "button button--secondary");
+          choice.setAttribute("aria-label", "剩余 " + i + " 次");
+          choice.addEventListener("click", () => {
+            remaining.value = String(i);
+            highlightRemaining();
+          });
+          choices.push(choice);
+        }
+      }
+      shortcuts.replaceChildren(...choices, follow);
+      follow.disabled = !limit.value;
+      highlightRemaining();
+    }
+    function highlightRemaining() {
+      for (const choice of shortcuts.querySelectorAll(".button--secondary")) {
+        choice.setAttribute("aria-pressed", String(choice.textContent === remaining.value));
+      }
+    }
+    limit.addEventListener("input", updateChoices);
+    remaining.addEventListener("input", highlightRemaining);
+    updateChoices();
+    rows = [row, shortcuts];
   } else {
     title = "账号团本额度";
     description = "账号「" + account.name + "」。只填上限时按满额保存。单团本两项留空可取消该项额度。";
@@ -1567,6 +1935,7 @@ function openRaidQuota(ref, { server, account, character, raid }) {
       ...Tracker.getRaidCatalog(server).map(({ name }) => quotaEditRow(name, name, Tracker.getAccountRaidQuota(account, name))),
     ];
   }
+  byId("save-raid-quota").textContent = raid ? "保存次数" : "保存额度";
   byId("raid-quota-title").textContent = title;
   byId("raid-quota-description").textContent = description;
   byId("raid-quota-fields").replaceChildren(...rows);
@@ -1604,7 +1973,7 @@ byId("raid-quota-form").addEventListener("submit", (event) => {
     if (!account || (quotaContext.raid && !raid) || (characterTotal && !character)) {
       throw new Error("这条记录已更新，请重新打开额度设置。");
     }
-    const rows = Array.from(byId("raid-quota-fields").children);
+    const rows = Array.from(byId("raid-quota-fields").querySelectorAll(".quota-edit-row"));
     const updates = rows.map((row) => readQuotaRow(row, raid ? Tracker.raidLimit(server) : undefined)).filter(Boolean);
     if (!updates.length) {
       raidQuotaDialog.close();
@@ -1627,7 +1996,8 @@ byId("raid-quota-form").addEventListener("submit", (event) => {
     const saved = saveState();
     raidQuotaDialog.close();
     render();
-    showToast(saved ? "团本额度已保存" : "团本额度已更新，请导出备份");
+    const item = raid ? "团本次数" : "团本额度";
+    showToast(item + (saved ? "已保存" : "已更新，请导出备份"));
   } catch (failure) {
     error.textContent = failure.message;
     error.hidden = false;
@@ -1720,6 +2090,7 @@ function deleteEntry(ref, kind) {
       const { server, account, zone } = records(ref);
       if (kind === "account") {
         server.accounts = server.accounts.filter((entry) => entry.id !== ref.account);
+        if (preferences[ref.server].account === ref.account) preferences[ref.server].account = "";
         setCollapsed(ref.account, false);
       } else if (kind === "zone" && account) {
         account.zones = account.zones.filter((entry) => entry.id !== ref.zone);
@@ -1819,7 +2190,10 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-accountList.addEventListener("click", (event) => {
+accountList.addEventListener("click", handleRecordClick);
+roleTools.addEventListener("click", handleRecordClick);
+
+function handleRecordClick(event) {
   const control = event.target.closest("button[data-action]");
   if (!control) return;
   const menu = control.closest(".entry-menu[open]");
@@ -1832,7 +2206,14 @@ accountList.addEventListener("click", (event) => {
   const record = records(ref);
   if (!record.account) return;
 
+  if (roleTools.open && !["remaining-minus", "remaining-plus"].includes(ref.action)) roleTools.close();
   switch (ref.action) {
+    case "role-tools":
+      if (!record.character) return;
+      roleToolsRef = ref;
+      renderRoleTools();
+      roleTools.showModal();
+      break;
     case "stamina":
     case "raid":
       recordProgress(ref, record, control);
@@ -1861,13 +2242,7 @@ accountList.addEventListener("click", (event) => {
     case "toggle-account": {
       const collapsed = control.getAttribute("aria-expanded") === "true";
       setCollapsed(ref.account, collapsed);
-      if (reset) {
-        render();
-      } else {
-        control.setAttribute("aria-expanded", String(!collapsed));
-        control.querySelector(".account-progress").textContent = accountProgress(record.account, collapsed);
-        byId(control.getAttribute("aria-controls")).hidden = collapsed;
-      }
+      render();
       break;
     }
     case "open-batch":
@@ -1918,9 +2293,12 @@ accountList.addEventListener("click", (event) => {
       deleteEntry(ref, ref.action.slice("delete-".length));
       break;
   }
-});
+}
 
-accountList.addEventListener("change", (event) => {
+accountList.addEventListener("change", handleRemainingChange);
+roleTools.addEventListener("change", handleRemainingChange);
+
+function handleRemainingChange(event) {
   const input = event.target.closest("input[data-field='remaining']");
   if (!input) return;
   const reset = resetAtBoundary();
@@ -1935,7 +2313,9 @@ accountList.addEventListener("change", (event) => {
     render();
     return;
   }
-  if (currentFilter() === "raid" && !raidCanRecord(account, character, raid)) {
+  if (roleTools.open) {
+    renderAccounts();
+  } else if (currentFilter() === "raid" && !raidCanRecord(account, character, raid)) {
     renderOverview();
     renderAccounts();
     return;
@@ -1945,7 +2325,7 @@ accountList.addEventListener("change", (event) => {
   row.querySelector("[data-action='remaining-minus']").disabled = raid.remaining <= 0;
   row.querySelector("[data-action='remaining-plus']").disabled = raid.remaining >= Tracker.raidLimit(server, raid);
   renderOverview();
-});
+}
 
 function setChoices(select, choices) {
   select.replaceChildren(...choices.map(([value, label]) => {
@@ -2337,7 +2717,11 @@ window.JingheApp = {
   renderOverview,
   renderRecoveryPoints,
   showToast,
-  openRaidRestore: () => byId("restore-raids").click(),
+  openRaidRestore: () => {
+    byId("restore-raids").click();
+    syncQuickNav();
+  },
+  syncQuickNav,
   getSync: () => deviceSync,
   getMarket: () => market,
   closeMenus,

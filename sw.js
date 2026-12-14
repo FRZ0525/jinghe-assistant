@@ -1,7 +1,7 @@
 "use strict";
 
 const CACHE_PREFIX = "jinghe-assistant-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v9";
+const CACHE_NAME = CACHE_PREFIX + "v10";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",

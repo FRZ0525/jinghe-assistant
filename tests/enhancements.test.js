@@ -374,7 +374,7 @@ test("index.html static asset ?v= hashes match disk bytes and icon assets are ve
   assert.equal(iconMatches.length, 3, "Expected favicon, apple-touch-icon, and brand-icon to reference versioned app-icon.png");
 });
 
-test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
+test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
   const swSource = readFileSync(join(__dirname, "../sw.js"), "utf8");
   const iconHash = createHash("sha256").update(readFileSync(join(__dirname, "../assets/app-icon.png"))).digest("hex").slice(0, 12);
   const listeners = new Map();
@@ -384,7 +384,7 @@ test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and
       ["https://jinghe.test/styles.css?v=test12345678", "OTHER_APP_CSS"],
       ["/foo", "keep"],
     ])],
-    ["jinghe-assistant-shell-v8", new Map([["/", "old"]])],
+    ["jinghe-assistant-shell-v9", new Map([["/", "old"]])],
   ]);
   const waitPromises = [];
   const self = {
@@ -398,7 +398,7 @@ test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and
       if (!cacheStore.has(name)) cacheStore.set(name, new Map());
       const bucket = cacheStore.get(name);
       return {
-        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v9" && u === "/" ? "JINGHE_V9_HTML" : "precached"); },
+        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v10" && u === "/" ? "JINGHE_V10_HTML" : "precached"); },
         async put(req, res) { bucket.set(typeof req === "string" ? req : req.url, res); },
         async match(req) { return bucket.get(typeof req === "string" ? req : req.url); },
       };
@@ -428,16 +428,16 @@ test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and
     listeners.get("install")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  const v9Bucket = cacheStore.get("jinghe-assistant-shell-v9");
-  assert.ok(v9Bucket, "Expected jinghe-assistant-shell-v9 cache to be created");
-  assert.equal(v9Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
+  const v10Bucket = cacheStore.get("jinghe-assistant-shell-v10");
+  assert.ok(v10Bucket, "Expected jinghe-assistant-shell-v10 cache to be created");
+  assert.equal(v10Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
 
   await new Promise((resolve) => {
     const ev = { waitUntil(p) { waitPromises.push(p); resolve(p); } };
     listeners.get("activate")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  assert.equal(cacheStore.has("jinghe-assistant-shell-v8"), false, "Old app shell cache should be deleted");
+  assert.equal(cacheStore.has("jinghe-assistant-shell-v9"), false, "Old app shell cache should be deleted");
   assert.equal(cacheStore.has("other-app-v1"), true, "Unrelated same-origin caches must be preserved");
 
   let responded;
@@ -453,7 +453,7 @@ test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and
   assert.ok(waitPromises.length >= 1, "Cache put should be registered via event.waitUntil");
   await Promise.all(waitPromises.splice(0));
   assert.equal(fetchCalls.length, 1, "Same-URL asset in other-app-v1 must not short-circuit jinghe cache");
-  assert.ok(v9Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
+  assert.ok(v10Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
 
   failNetwork = true;
   let offlineNav;
@@ -465,7 +465,7 @@ test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and
     };
     listeners.get("fetch")(ev);
   });
-  assert.equal(await offlineNav, "JINGHE_V9_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
+  assert.equal(await offlineNav, "JINGHE_V10_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
 });
 
 test("features.js handles daily trend empty/zero states, market presets, and trend chart edge cases", async () => {
@@ -564,7 +564,7 @@ test("features.js handles daily trend empty/zero states, market presets, and tre
     "open-stats", "close-stats", "stats-range-tabs", "market-tools-dialog", "open-market-tools",
     "close-market-tools", "market-calc-coins", "market-calc-rmb", "market-calc-net",
     "market-calc-coins-label", "market-tools-rate-note", "market-fee-tabs", "market-chart-range",
-    "market-chart-stats", "market-chart-wrap",
+    "market-chart-stats", "market-chart-wrap", "cycle-countdown", "mobile-countdown",
   ]) {
     regEl(id, id.includes("dialog") ? "dialog" : id.includes("calc-coins") || id.includes("calc-rmb") ? "input" : "div");
   }
@@ -635,6 +635,10 @@ test("features.js handles daily trend empty/zero states, market presets, and tre
     Object,
     String,
   });
+
+  // 0) Countdown syncs to both desktop and mobile elements
+  assert.ok(byIdMap.get("cycle-countdown").textContent.includes("距下次日切"));
+  assert.equal(byIdMap.get("mobile-countdown").textContent, byIdMap.get("cycle-countdown").textContent);
 
   // 1) Daily trend empty & zero-bar tests
   const dailyChart = byIdMap.get("stats-daily-chart");
