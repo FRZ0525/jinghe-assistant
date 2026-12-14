@@ -910,6 +910,30 @@ function testRepeatableRaidResets() {
   assert.strictEqual(Tracker.getCharacterRaidQuota(restoredRole).remaining, 30);
 }
 
+function testImportRosterStaminaPatch() {
+  let server = Tracker.createServerState("regular");
+  const initial = Tracker.importRoster(server, [
+    { account: "主号", zone: "1区", character: "一号", level: 85, power: "8万", staminaDone: false },
+  ]);
+  server = initial.server;
+  assert.strictEqual(server.accounts[0].zones[0].characters[0].staminaDone, false);
+
+  // Updating without staminaDone preserves existing staminaDone
+  const noStamina = Tracker.importRoster(server, [
+    { account: "主号", zone: "1区", character: "一号", level: 85, power: "8万" },
+  ]);
+  assert.strictEqual(noStamina.updatedCharacters, 0);
+  assert.strictEqual(noStamina.skippedCharacters, 1);
+  assert.strictEqual(noStamina.server.accounts[0].zones[0].characters[0].staminaDone, false);
+
+  // Explicit staminaDone: true updates the existing character cleanly
+  const cleared = Tracker.importRoster(noStamina.server, [
+    { account: "主号", zone: "1区", character: "一号", level: 85, staminaDone: true },
+  ]);
+  assert.strictEqual(cleared.updatedCharacters, 1);
+  assert.strictEqual(cleared.server.accounts[0].zones[0].characters[0].staminaDone, true);
+}
+
 function main() {
   testDefaults();
   testRaidRules();
@@ -939,6 +963,7 @@ function main() {
   testRaidClearLimitsAndLegacy();
   testRepeatableRaidResets();
   testRejectsBadBackup();
+  testImportRosterStaminaPatch();
   console.log("tracker tests passed");
 }
 

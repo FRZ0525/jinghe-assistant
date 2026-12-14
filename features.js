@@ -309,9 +309,21 @@
     netEl.textContent = marketFeePercent > 0 ? "扣费后约 " + net.toFixed(2) + " 元" : "实收 " + net.toFixed(2) + " 元";
   }
 
+  function syncMarketPresetState() {
+    const presets = byId("market-calc-presets");
+    if (!presets) return;
+    const raw = (byId("market-calc-coins")?.value || "").trim();
+    const numeric = Number(raw);
+    for (const btn of presets.querySelectorAll("button[data-coins]")) {
+      const active = raw !== "" && Number.isFinite(numeric) && numeric === Number(btn.dataset.coins);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
   function syncCoinsToRmb() {
     const rate = activePerYuan();
     const coins = Number(byId("market-calc-coins").value);
+    syncMarketPresetState();
     if (!(rate > 0) || !Number.isFinite(coins) || coins < 0) {
       byId("market-calc-rmb").value = "";
       updateMarketCalcNet();
@@ -326,44 +338,49 @@
     const rmb = Number(byId("market-calc-rmb").value);
     if (!(rate > 0) || !Number.isFinite(rmb) || rmb < 0) {
       byId("market-calc-coins").value = "";
+      syncMarketPresetState();
       updateMarketCalcNet();
       return;
     }
     byId("market-calc-coins").value = (rmb * rate).toFixed(2);
+    syncMarketPresetState();
     updateMarketCalcNet();
   }
 
   function renderMarketChart(points, currency) {
     const wrap = byId("market-chart-wrap");
     const stats = byId("market-chart-stats");
-    if (!points.length) {
+    const validPoints = (Array.isArray(points) ? points : [])
+      .filter((p) => p && Number.isFinite(Number(p.perYuan)) && Number(p.perYuan) > 0)
+      .map((p) => ({ date: String(p.date || ""), perYuan: Number(p.perYuan) }));
+    if (!validPoints.length) {
       stats.textContent = "暂无足够的历史记录，每次获取当日报价后会自动记录。";
       wrap.replaceChildren(make("p", "dialog-message", "暂无走势数据。"));
       return;
     }
-    const values = points.map((p) => p.perYuan);
+    const values = validPoints.map((p) => p.perYuan);
     const min = Math.min(...values);
     const max = Math.max(...values);
     const avg = values.reduce((a, b) => a + b, 0) / values.length;
-    stats.textContent = "共 " + points.length + " 天 · 1元约 " +
+    stats.textContent = "共 " + validPoints.length + " 天 · 1元约 " +
       min.toFixed(2) + " ~ " + max.toFixed(2) + " 万" + currency + "（均值 " + avg.toFixed(2) + "）";
 
     const width = 420;
-    const height = 140;
-    const padX = 12;
-    const padY = 16;
-    const spanY = max - min || 1;
-    const coords = points.map((point, index) => {
-      const x = points.length === 1 ? width / 2 : padX + (index / (points.length - 1)) * (width - padX * 2);
-      const y = height - padY - ((point.perYuan - min) / spanY) * (height - padY * 2);
+    const height = 148;
+    const padLeft = 48;
+    const padRight = 14;
+    const padTop = 18;
+    const padBottom = 18;
+    const plotW = width - padLeft - padRight;
+    const plotH = height - padTop - padBottom;
+    const midY = padTop + plotH / 2;
+    const isFlat = validPoints.length === 1 || Math.abs(max - min) < 1e-9;
+    const spanY = isFlat ? 1 : max - min;
+    const coords = validPoints.map((point, index) => {
+      const x = validPoints.length === 1 ? padLeft + plotW / 2 : padLeft + (index / (validPoints.length - 1)) * plotW;
+      const y = isFlat ? midY : height - padBottom - ((point.perYuan - min) / spanY) * plotH;
       return [x, y, point];
     });
-    const linePoints = coords.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(" ");
-    const areaPoints = [
-      coords[0][0].toFixed(1) + "," + (height - padY),
-      ...coords.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)),
-      coords[coords.length - 1][0].toFixed(1) + "," + (height - padY),
-    ].join(" ");
 
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
@@ -372,19 +389,60 @@
     svg.setAttribute("role", "img");
     svg.setAttribute("aria-label", currency + "历史报价折线图");
 
-    const poly = document.createElementNS(svgNS, "polygon");
-    poly.setAttribute("points", areaPoints);
-    poly.setAttribute("fill", "var(--accent-soft)");
-    svg.append(poly);
+    const addGuide = (yPos, labelText) => {
+      const grid = document.createElementNS(svgNS, "line");
+      grid.setAttribute("class", "market-chart-grid");
+      grid.setAttribute("x1", String(padLeft));
+      grid.setAttribute("y1", yPos.toFixed(1));
+      grid.setAttribute("x2", String(width - padRight));
+      grid.setAttribute("y2", yPos.toFixed(1));
+      svg.append(grid);
 
-    const line = document.createElementNS(svgNS, "polyline");
-    line.setAttribute("points", linePoints);
-    line.setAttribute("fill", "none");
-    line.setAttribute("stroke", "var(--accent)");
-    line.setAttribute("stroke-width", "2.5");
-    line.setAttribute("stroke-linecap", "round");
-    line.setAttribute("stroke-linejoin", "round");
-    svg.append(line);
+      const label = document.createElementNS(svgNS, "text");
+      label.setAttribute("class", "market-chart-axis-label");
+      label.setAttribute("x", String(padLeft - 6));
+      label.setAttribute("y", (yPos + 3.5).toFixed(1));
+      label.setAttribute("text-anchor", "end");
+      label.textContent = labelText;
+      svg.append(label);
+    };
+
+    if (isFlat) {
+      addGuide(midY, max.toFixed(2));
+    } else {
+      addGuide(padTop, max.toFixed(2));
+      addGuide(height - padBottom, min.toFixed(2));
+    }
+
+    if (coords.length >= 2) {
+      const linePoints = coords.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(" ");
+      const areaPoints = [
+        coords[0][0].toFixed(1) + "," + (height - padBottom),
+        ...coords.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)),
+        coords[coords.length - 1][0].toFixed(1) + "," + (height - padBottom),
+      ].join(" ");
+
+      const poly = document.createElementNS(svgNS, "polygon");
+      poly.setAttribute("points", areaPoints);
+      poly.setAttribute("fill", "var(--accent-soft)");
+      svg.append(poly);
+
+      const line = document.createElementNS(svgNS, "polyline");
+      line.setAttribute("points", linePoints);
+      line.setAttribute("fill", "none");
+      line.setAttribute("stroke", "var(--accent)");
+      line.setAttribute("stroke-width", "2.5");
+      line.setAttribute("stroke-linecap", "round");
+      line.setAttribute("stroke-linejoin", "round");
+      svg.append(line);
+    }
+
+    const formatPoint = (pt) => pt.date + "：1元 = " + pt.perYuan.toFixed(4) + " 万" + currency;
+    const pointDetail = make(
+      "p",
+      "market-chart-point",
+      coords.length === 1 ? formatPoint(coords[0][2]) : "悬停或点击节点查看当日比例"
+    );
 
     for (const [x, y, pt] of coords) {
       const dot = document.createElementNS(svgNS, "circle");
@@ -392,20 +450,42 @@
       dot.setAttribute("cy", y.toFixed(1));
       dot.setAttribute("r", "3.5");
       dot.setAttribute("fill", "var(--accent-deep)");
+      svg.append(dot);
+
+      const hit = document.createElementNS(svgNS, "circle");
+      hit.setAttribute("class", "market-chart-hit");
+      hit.setAttribute("cx", x.toFixed(1));
+      hit.setAttribute("cy", y.toFixed(1));
+      hit.setAttribute("r", "10");
+      hit.setAttribute("tabindex", "0");
+      hit.setAttribute("role", "button");
+      hit.setAttribute("aria-label", formatPoint(pt));
       const title = document.createElementNS(svgNS, "title");
       title.textContent = pt.date + "：1元=" + pt.perYuan.toFixed(4) + "万" + currency;
-      dot.append(title);
-      svg.append(dot);
+      hit.append(title);
+      const showDetail = () => {
+        pointDetail.textContent = formatPoint(pt);
+      };
+      hit.addEventListener("mouseenter", showDetail);
+      hit.addEventListener("focus", showDetail);
+      hit.addEventListener("click", showDetail);
+      hit.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          showDetail();
+        }
+      });
+      svg.append(hit);
     }
 
-    const axis = points.length === 1
-      ? make("div", "stats-bar-head", make("small", "", points[0].date))
+    const axis = validPoints.length === 1
+      ? make("div", "stats-bar-head", make("small", "", validPoints[0].date))
       : make("div", "stats-bar-head",
-        make("small", "", points[0].date),
-        make("small", "", points[points.length - 1].date)
+        make("small", "", validPoints[0].date),
+        make("small", "", validPoints[validPoints.length - 1].date)
       );
-    if (points.length === 1) axis.style.justifyContent = "center";
-    wrap.replaceChildren(svg, axis);
+    if (validPoints.length === 1) axis.style.justifyContent = "center";
+    wrap.replaceChildren(svg, axis, pointDetail);
   }
 
   async function loadMarketHistory() {
@@ -441,6 +521,14 @@
   byId("close-market-tools")?.addEventListener("click", () => marketToolsDialog.close());
   byId("market-calc-coins")?.addEventListener("input", syncCoinsToRmb);
   byId("market-calc-rmb")?.addEventListener("input", syncRmbToCoins);
+  byId("market-calc-presets")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-coins]");
+    if (!btn) return;
+    const coinsInput = byId("market-calc-coins");
+    if (!coinsInput) return;
+    coinsInput.value = btn.dataset.coins || "";
+    syncCoinsToRmb();
+  });
   byId("market-fee-tabs")?.addEventListener("click", (event) => {
     const btn = event.target.closest("button[data-fee]");
     if (!btn) return;
@@ -534,15 +622,21 @@
     }) : [make("p", "dialog-message", "所选范围内暂无通关统计。")]));
 
     const dailyChart = byId("stats-daily-chart");
-    if (!list.length) {
+    const recent = list.slice(-14);
+    const hasDailyActivity = recent.some((d) => (d.raidClears + d.staminaDone) > 0);
+    dailyChart.classList.toggle("is-empty", !hasDailyActivity);
+    if (!hasDailyActivity) {
       dailyChart.replaceChildren(make("p", "dialog-message", "暂无每日记录。"));
     } else {
-      const recent = list.slice(-14);
       const peak = Math.max(1, ...recent.map((d) => d.raidClears + d.staminaDone));
       dailyChart.replaceChildren(...recent.map((day) => {
         const total = day.raidClears + day.staminaDone;
         const bar = make("div", "stats-day-bar");
-        bar.style.height = Math.max(6, Math.round((total / peak) * 100)) + "%";
+        if (total <= 0) {
+          bar.classList.add("is-zero");
+        } else {
+          bar.style.height = Math.max(8, Math.round((total / peak) * 100)) + "%";
+        }
         bar.title = day.date + "：体力 " + day.staminaDone + "，通关 " + day.raidClears;
         return make("div", "stats-day-col", bar, make("small", "", day.date.slice(8)));
       }));

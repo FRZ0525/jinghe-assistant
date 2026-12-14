@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { once } = require("node:events");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
@@ -185,6 +186,10 @@ test("server exposes healthcheck, security headers, ETag/304, multi-hop XFF, his
   const versioned = await service.request("/features.js?v=0123456789ab", { method: "HEAD" });
   assert.equal(versioned.status, 200);
   assert.match(versioned.headers.get("cache-control"), /immutable/);
+  const iconHash = createHash("sha256").update(readFileSync(join(__dirname, "../assets/app-icon.png"))).digest("hex").slice(0, 12);
+  const iconRes = await service.request(`/assets/app-icon.png?v=${iconHash}`, { method: "HEAD" });
+  assert.equal(iconRes.status, 200);
+  assert.match(iconRes.headers.get("cache-control"), /immutable/);
   assert.equal((await service.request("/manifest.webmanifest", { method: "HEAD" })).status, 200);
   assert.equal((await service.request("/sw.js", { method: "HEAD" })).status, 200);
   assert.equal((await service.request("/coa-scene.webp", { method: "HEAD" })).status, 404);
@@ -352,4 +357,396 @@ test("sync-merge merges character meta, customTasks, and activityLog cleanly", (
   assert.equal(mChar.note, "主力");
   assert.deepEqual(merged.data.servers.regular.customTasks[0].done, { [c1.id]: true, [c2.id]: true });
   assert.equal(merged.data.servers.regular.activityLog.length, 2);
+});
+
+test("index.html static asset ?v= hashes match disk bytes and icon assets are versioned", () => {
+  const html = readFileSync(join(__dirname, "../index.html"), "utf8");
+  const versionedRefs = [...html.matchAll(/(?:href|src)="\.\/([^"?]+)\?v=([a-f0-9]{12})"/g)];
+  assert.ok(versionedRefs.length >= 14, `Expected >=14 versioned refs, got ${versionedRefs.length}`);
+  for (const [, relPath, actualHash] of versionedRefs) {
+    const fileBytes = readFileSync(join(__dirname, "../", relPath));
+    const expectedHash = createHash("sha256").update(fileBytes).digest("hex").slice(0, 12);
+    assert.equal(actualHash, expectedHash, `Hash mismatch for ${relPath}`);
+  }
+  const unversionedIcons = [...html.matchAll(/assets\/app-icon\.png(?!\?v=[a-f0-9]{12})/g)];
+  assert.equal(unversionedIcons.length, 0, "All app-icon.png references in index.html must include ?v= hash");
+  const iconMatches = [...html.matchAll(/assets\/app-icon\.png\?v=([a-f0-9]{12})/g)];
+  assert.equal(iconMatches.length, 3, "Expected favicon, apple-touch-icon, and brand-icon to reference versioned app-icon.png");
+});
+
+test("sw.js v9 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
+  const swSource = readFileSync(join(__dirname, "../sw.js"), "utf8");
+  const iconHash = createHash("sha256").update(readFileSync(join(__dirname, "../assets/app-icon.png"))).digest("hex").slice(0, 12);
+  const listeners = new Map();
+  const cacheStore = new Map([
+    ["other-app-v1", new Map([
+      ["/", "OTHER_APP_HTML"],
+      ["https://jinghe.test/styles.css?v=test12345678", "OTHER_APP_CSS"],
+      ["/foo", "keep"],
+    ])],
+    ["jinghe-assistant-shell-v8", new Map([["/", "old"]])],
+  ]);
+  const waitPromises = [];
+  const self = {
+    location: { origin: "https://jinghe.test" },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    skipWaiting() { return Promise.resolve(); },
+    clients: { claim() { return Promise.resolve(); } },
+  };
+  const caches = {
+    async open(name) {
+      if (!cacheStore.has(name)) cacheStore.set(name, new Map());
+      const bucket = cacheStore.get(name);
+      return {
+        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v9" && u === "/" ? "JINGHE_V9_HTML" : "precached"); },
+        async put(req, res) { bucket.set(typeof req === "string" ? req : req.url, res); },
+        async match(req) { return bucket.get(typeof req === "string" ? req : req.url); },
+      };
+    },
+    async keys() { return [...cacheStore.keys()]; },
+    async delete(name) { return cacheStore.delete(name); },
+    async match(req) {
+      const key = typeof req === "string" ? req : req.url;
+      for (const bucket of cacheStore.values()) {
+        if (bucket.has(key)) return bucket.get(key);
+      }
+      return undefined;
+    },
+  };
+  let failNetwork = false;
+  const fetchCalls = [];
+  const fetch = async (req) => {
+    if (failNetwork) throw new Error("offline");
+    fetchCalls.push(typeof req === "string" ? req : req.url);
+    return { ok: true, clone() { return { cloned: true }; } };
+  };
+
+  runInNewContext(swSource, { self, caches, fetch, URL, Response });
+
+  await new Promise((resolve) => {
+    const ev = { waitUntil(p) { waitPromises.push(p); resolve(p); } };
+    listeners.get("install")(ev);
+  });
+  await Promise.all(waitPromises.splice(0));
+  const v9Bucket = cacheStore.get("jinghe-assistant-shell-v9");
+  assert.ok(v9Bucket, "Expected jinghe-assistant-shell-v9 cache to be created");
+  assert.equal(v9Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
+
+  await new Promise((resolve) => {
+    const ev = { waitUntil(p) { waitPromises.push(p); resolve(p); } };
+    listeners.get("activate")(ev);
+  });
+  await Promise.all(waitPromises.splice(0));
+  assert.equal(cacheStore.has("jinghe-assistant-shell-v8"), false, "Old app shell cache should be deleted");
+  assert.equal(cacheStore.has("other-app-v1"), true, "Unrelated same-origin caches must be preserved");
+
+  let responded;
+  await new Promise((resolve) => {
+    const ev = {
+      request: { method: "GET", url: "https://jinghe.test/styles.css?v=test12345678", mode: "cors" },
+      respondWith(p) { responded = p; resolve(); },
+      waitUntil(p) { waitPromises.push(p); },
+    };
+    listeners.get("fetch")(ev);
+  });
+  await responded;
+  assert.ok(waitPromises.length >= 1, "Cache put should be registered via event.waitUntil");
+  await Promise.all(waitPromises.splice(0));
+  assert.equal(fetchCalls.length, 1, "Same-URL asset in other-app-v1 must not short-circuit jinghe cache");
+  assert.ok(v9Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
+
+  failNetwork = true;
+  let offlineNav;
+  await new Promise((resolve) => {
+    const ev = {
+      request: { method: "GET", url: "https://jinghe.test/", mode: "navigate" },
+      respondWith(p) { offlineNav = p; resolve(); },
+      waitUntil(p) { waitPromises.push(p); },
+    };
+    listeners.get("fetch")(ev);
+  });
+  assert.equal(await offlineNav, "JINGHE_V9_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
+});
+
+test("features.js handles daily trend empty/zero states, market presets, and trend chart edge cases", async () => {
+  const featuresSource = readFileSync(join(__dirname, "../features.js"), "utf8");
+
+  class FakeClassList {
+    constructor(el) { this.el = el; this.set = new Set(); }
+    add(...names) { for (const n of names) this.set.add(n); }
+    remove(...names) { for (const n of names) this.set.delete(n); }
+    toggle(name, force) {
+      if (force === undefined) {
+        if (this.set.has(name)) { this.set.delete(name); return false; }
+        this.set.add(name); return true;
+      }
+      if (force) this.set.add(name); else this.set.delete(name);
+      return Boolean(force);
+    }
+    contains(name) { return this.set.has(name); }
+  }
+
+  class FakeEl {
+    constructor(tag, id = "") {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.children = [];
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.dataset = {};
+      this.value = "";
+      this._textContent = "";
+      this.classList = new FakeClassList(this);
+      this.title = "";
+    }
+    set className(val) { this.classList.set = new Set(String(val || "").split(/\s+/).filter(Boolean)); }
+    get className() { return [...this.classList.set].join(" "); }
+    set textContent(val) { this._textContent = String(val ?? ""); this.children = []; }
+    get textContent() {
+      if (this.children.length) return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+      return this._textContent;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === "string") this._textContent += n;
+        else if (n) { n.parentNode = this; this.children.push(n); }
+      }
+    }
+    replaceChildren(...nodes) { this.children = []; this._textContent = ""; this.append(...nodes); }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+      if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v);
+    }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type, extra = {}) {
+      const target = extra.target || this;
+      const event = { target, preventDefault() {}, ...extra };
+      for (const fn of this.listeners.get(type) || []) fn(event);
+      return event;
+    }
+    closest(selector) {
+      let cur = this;
+      const attrMatch = selector.match(/^button\[(.+)\]$/);
+      while (cur) {
+        if (attrMatch && cur.tagName === "BUTTON" && cur.attributes.has(attrMatch[1])) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const attrMatch = selector.match(/^button\[(.+)\]$/);
+      const walk = (node) => {
+        for (const ch of node.children || []) {
+          if (typeof ch === "string") continue;
+          if (attrMatch && ch.tagName === "BUTTON" && ch.attributes.has(attrMatch[1])) out.push(ch);
+          else if (!attrMatch && (ch.classList.contains(selector.replace(/^\./, "")) || ch.tagName.toLowerCase() === selector)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+  }
+
+  const byIdMap = new Map();
+  const regEl = (id, tag = "div") => { const el = new FakeEl(tag, id); byIdMap.set(id, el); return el; };
+  for (const id of [
+    "theme-toggle", "stats-dialog", "stats-cards", "stats-raid-bars", "stats-daily-chart",
+    "open-stats", "close-stats", "stats-range-tabs", "market-tools-dialog", "open-market-tools",
+    "close-market-tools", "market-calc-coins", "market-calc-rmb", "market-calc-net",
+    "market-calc-coins-label", "market-tools-rate-note", "market-fee-tabs", "market-chart-range",
+    "market-chart-stats", "market-chart-wrap",
+  ]) {
+    regEl(id, id.includes("dialog") ? "dialog" : id.includes("calc-coins") || id.includes("calc-rmb") ? "input" : "div");
+  }
+  const presetsWrap = regEl("market-calc-presets");
+  const presetBtns = {};
+  for (const v of ["10", "50", "100", "500"]) {
+    const b = new FakeEl("button");
+    b.setAttribute("data-coins", v);
+    presetBtns[v] = b;
+    presetsWrap.append(b);
+  }
+  const feeTabs = byIdMap.get("market-fee-tabs");
+  const fee5 = new FakeEl("button");
+  fee5.setAttribute("data-fee", "5");
+  feeTabs.append(fee5);
+  const statsTabs = byIdMap.get("stats-range-tabs");
+  for (const days of ["1", "7", "30"]) {
+    const b = new FakeEl("button");
+    b.setAttribute("data-stats-days", days);
+    statsTabs.append(b);
+  }
+
+  let currentPerYuan = 2;
+  let currentPoints = [];
+  const serverState = {
+    accounts: [],
+    activityLog: [],
+  };
+  const windowObj = {
+    Tracker,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    JingheApp: {
+      closeMenus() {},
+      currentTool: () => "raids",
+      getState: () => ({ dailyDate: "2026-11-20" }),
+      currentServer: () => ({ serverId: "regular", ...serverState }),
+      getMarket: () => ({
+        getLatestSnapshot: () => (currentPerYuan > 0 ? { quotes: [{ perYuan: currentPerYuan }] } : null),
+      }),
+    },
+  };
+  const documentObj = {
+    documentElement: { dataset: {} },
+    getElementById: (id) => byIdMap.get(id) || null,
+    querySelector: () => null,
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    addEventListener() {},
+  };
+  const fetchMock = async () => ({ ok: true, async json() { return { points: currentPoints, currency: "铸纹币" }; } });
+
+  runInNewContext(featuresSource, {
+    window: windowObj,
+    document: documentObj,
+    navigator: {},
+    localStorage: { getItem: () => null, setItem() {} },
+    fetch: fetchMock,
+    Date,
+    Number,
+    Math,
+    Map,
+    Array,
+    Object,
+    String,
+  });
+
+  // 1) Daily trend empty & zero-bar tests
+  const dailyChart = byIdMap.get("stats-daily-chart");
+  byIdMap.get("open-stats").dispatch("click");
+  assert.equal(dailyChart.classList.contains("is-empty"), true);
+  assert.equal(dailyChart.textContent, "暂无每日记录。");
+
+  // Activity older than recent 14 days while last 14 days are all 0 -> still empty
+  serverState.activityLog = [
+    { date: "2026-11-01", staminaDone: 3, raidClears: 4, byRaid: { "魔棋战局": 4 } },
+    ...Array.from({ length: 14 }, (_, i) => ({
+      date: `2026-11-${String(7 + i).padStart(2, "0")}`,
+      staminaDone: 0,
+      raidClears: 0,
+      byRaid: {},
+    })),
+  ];
+  statsTabs.dispatch("click", { target: statsTabs.children[2] }); // 30 days
+  assert.equal(dailyChart.classList.contains("is-empty"), true);
+
+  // Mix zero and non-zero days inside recent 14 -> clears .is-empty, 0-day gets .is-zero with no height%
+  serverState.activityLog[serverState.activityLog.length - 1].raidClears = 5;
+  statsTabs.dispatch("click", { target: statsTabs.children[1] }); // 7 days
+  assert.equal(dailyChart.classList.contains("is-empty"), false);
+  const bars = dailyChart.children.map((col) => col.children[0]);
+  assert.equal(bars[0].classList.contains("is-zero"), true);
+  assert.equal(bars[0].style.height, undefined);
+  assert.equal(bars.at(-1).classList.contains("is-zero"), false);
+  assert.equal(bars.at(-1).style.height, "100%");
+
+  // 2) Market calculator presets & zero-rate guard
+  currentPoints = [
+    { date: "2026-11-18", perYuan: 2 },
+    { date: "2026-11-19", perYuan: 2 },
+  ];
+  byIdMap.get("open-market-tools").dispatch("click");
+  await new Promise(setImmediate);
+  assert.equal(byIdMap.get("market-calc-coins").value, "100");
+  assert.equal(byIdMap.get("market-calc-rmb").value, "50.00");
+  assert.equal(presetBtns["100"].getAttribute("aria-pressed"), "true");
+
+  presetsWrap.dispatch("click", { target: presetBtns["50"] });
+  assert.equal(byIdMap.get("market-calc-coins").value, "50");
+  assert.equal(byIdMap.get("market-calc-rmb").value, "25.00");
+  assert.equal(presetBtns["50"].getAttribute("aria-pressed"), "true");
+  assert.equal(presetBtns["100"].getAttribute("aria-pressed"), "false");
+
+  feeTabs.dispatch("click", { target: fee5 });
+  assert.match(byIdMap.get("market-calc-net").textContent, /23\.75/);
+
+  currentPerYuan = 0;
+  presetsWrap.dispatch("click", { target: presetBtns["10"] });
+  assert.equal(byIdMap.get("market-calc-rmb").value, "");
+  assert.equal(byIdMap.get("market-calc-net").textContent, "");
+
+  // 3) Flat-line & invalid-point SVG safety + hit-target interaction
+  const chartWrap = byIdMap.get("market-chart-wrap");
+  const svg = chartWrap.children[0];
+  assert.equal(svg.tagName, "SVG");
+  const axisLabels = svg.querySelectorAll(".market-chart-axis-label");
+  assert.equal(axisLabels.length, 1, "Flat series should render a single merged Y-axis label");
+  const hits = svg.querySelectorAll(".market-chart-hit");
+  assert.equal(hits.length, 2);
+  for (const hit of hits) {
+    assert.ok(Number.isFinite(Number(hit.getAttribute("cx"))));
+    assert.ok(Number.isFinite(Number(hit.getAttribute("cy"))));
+  }
+  hits[1].dispatch("click");
+  assert.match(chartWrap.children[2].textContent, /2026-11-19：1元 = 2\.0000 万铸纹币/);
+  hits[0].dispatch("mouseenter");
+  assert.match(chartWrap.children[2].textContent, /2026-11-18：1元 = 2\.0000 万铸纹币/);
+  hits[1].dispatch("focus");
+  assert.match(chartWrap.children[2].textContent, /2026-11-19：1元 = 2\.0000 万铸纹币/);
+  let enterPrevented = false;
+  hits[0].dispatch("keydown", { key: "Enter", preventDefault() { enterPrevented = true; } });
+  assert.equal(enterPrevented, true);
+  assert.match(chartWrap.children[2].textContent, /2026-11-18：1元 = 2\.0000 万铸纹币/);
+  let spacePrevented = false;
+  hits[1].dispatch("keydown", { key: " ", preventDefault() { spacePrevented = true; } });
+  assert.equal(spacePrevented, true);
+  assert.match(chartWrap.children[2].textContent, /2026-11-19：1元 = 2\.0000 万铸纹币/);
+
+  // 4) Single-point + invalid points filtering & multi-point bounds
+  currentPoints = [
+    { date: "2026-11-17", perYuan: -3 },
+    { date: "2026-11-18", perYuan: Number.NaN },
+    { date: "2026-11-19", perYuan: 2.5 },
+  ];
+  byIdMap.get("market-chart-range").dispatch("click", { target: (() => {
+    const b = new FakeEl("button");
+    b.setAttribute("data-days", "30");
+    return b;
+  })() });
+  await new Promise(setImmediate);
+  const singleSvg = chartWrap.children[0];
+  assert.equal(singleSvg.querySelectorAll(".market-chart-axis-label").length, 1);
+  assert.equal(singleSvg.querySelectorAll(".market-chart-hit").length, 1);
+  assert.match(chartWrap.children[2].textContent, /2026-11-19：1元 = 2\.5000 万铸纹币/);
+
+  currentPoints = [
+    { date: "2026-11-18", perYuan: 2.0 },
+    { date: "2026-11-19", perYuan: 3.5 },
+  ];
+  byIdMap.get("open-market-tools").dispatch("click");
+  await new Promise(setImmediate);
+  const multiSvg = chartWrap.children[0];
+  const multiLabels = multiSvg.querySelectorAll(".market-chart-axis-label");
+  assert.equal(multiLabels.length, 2);
+  assert.equal(multiLabels[0].textContent, "3.50");
+  assert.equal(multiLabels[1].textContent, "2.00");
+  for (const hit of multiSvg.querySelectorAll(".market-chart-hit")) {
+    assert.ok(Number.isFinite(Number(hit.getAttribute("cx"))));
+    assert.ok(Number.isFinite(Number(hit.getAttribute("cy"))));
+  }
 });

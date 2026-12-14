@@ -1290,6 +1290,7 @@
       zone: validateRosterName(readRosterName(fields.zone, defaults.zone), "区服名称", location),
       character: validateRosterName(readRosterName(fields.character, ""), "角色名称", location),
       ...validateRosterProfile(fields, location),
+      ...(typeof fields.staminaDone === "boolean" ? { staminaDone: fields.staminaDone } : {}),
     };
   }
 
@@ -1404,9 +1405,13 @@
 
       const characters = rosterMatches(zone.characters, row.character);
       const profile = normalizeCharacterProfile(row);
+      const patch = {
+        ...profile,
+        ...(typeof row.staminaDone === "boolean" ? { staminaDone: row.staminaDone } : {}),
+      };
       if (characters.length) {
         const changes = characters.some((character) =>
-          Object.entries(profile).some(([field, value]) => character[field] !== value)
+          Object.entries(patch).some(([field, value]) => character[field] !== value)
         );
         if (!changes) {
           skippedCharacters += 1;
@@ -1415,7 +1420,7 @@
         if (characters.length > 1) {
           throw new Error(location + "区服「" + zone.name + "」有多个同名角色「" + row.character + "」，无法更新资料");
         }
-        Object.assign(characters[0], profile);
+        Object.assign(characters[0], patch);
         updatedCharacters += 1;
         continue;
       }
@@ -1424,7 +1429,7 @@
         throw new Error(location + label + "角色超过 " + CHARACTER_LIMIT + " 个");
       }
       const character = createCharacter(row.character, server.activeRaids, server.maxAttempts);
-      zone.characters.push(Object.assign(character, profile));
+      zone.characters.push(Object.assign(character, patch));
       characterCount += 1;
       addedCharacters += 1;
     }

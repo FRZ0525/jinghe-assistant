@@ -7,28 +7,28 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="description" content="记录晶核常规服和赛季服的副本次数与每日体力。">
   <title>晶核助手</title>
-  <link rel="icon" href="./assets/app-icon.png">
-  <link rel="apple-touch-icon" href="./assets/app-icon.png">
+  <link rel="icon" href="./assets/app-icon.png?v=13039d4a5d06">
+  <link rel="apple-touch-icon" href="./assets/app-icon.png?v=13039d4a5d06">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./assets/fonts/fonts.css?v=242dfb3fb40b">
-  <link rel="stylesheet" href="./styles.css?v=544061a449f2">
-  <script src="./tracker.js?v=684b92741b41" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=b805618a6a79">
+  <script src="./tracker.js?v=dfcc6d849288" defer></script>
   <script src="./roster-ocr.js?v=15f9b2670f87" defer></script>
   <script src="./roster-layout.js?v=8d29df622f48" defer></script>
-  <script src="./roster-import.js?v=f0483291e156" defer></script>
+  <script src="./roster-import.js?v=2aef5b2112dc" defer></script>
   <script src="./sync-merge.js?v=1148621f68ed" defer></script>
   <script src="./sync-client.js?v=502cc56d2de3" defer></script>
   <script src="./market-client.js?v=98b3512592de" defer></script>
   <script src="./recovery.js?v=71e2038f114a" defer></script>
   <script src="./app.js?v=92ebd27b1b18" defer></script>
-  <script src="./features.js?v=bd237aebeec4" defer></script>
+  <script src="./features.js?v=63773bdcc8df" defer></script>
 </head>
 <body data-server="regular">
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
-          <img class="brand-icon" src="./assets/app-icon.png" alt="" width="52" height="52">
+          <img class="brand-icon" src="./assets/app-icon.png?v=13039d4a5d06" alt="" width="52" height="52">
           <span class="brand-name">晶核助手</span>
         </div>
         <nav class="server-switch" id="server-nav" aria-label="服务器">
@@ -306,8 +306,8 @@
       </form>
       <p class="dialog-message" id="sync-password-message" role="status" hidden></p>
     </div>
-    <div class="dialog-actions">
-      <button class="button button--quiet" type="button" id="sync-close">关闭</button>
+    <div class="dialog-actions dialog-footer">
+      <button class="button button--secondary" type="button" id="sync-close">关闭</button>
     </div>
   </dialog>
 
@@ -325,13 +325,17 @@
         <span>导入备份</span>
         <textarea id="backup-input" rows="4" spellcheck="false" placeholder="粘贴备份 JSON，或选择备份文件"></textarea>
       </label>
-      <label class="dialog-field">
-        <span>选择 JSON 文件</span>
-        <input type="file" id="backup-file" accept=".json,application/json,text/plain">
-      </label>
+      <div class="dialog-field">
+        <span id="backup-file-label">选择 JSON 文件</span>
+        <label class="backup-file-picker" for="backup-file">
+          <span class="backup-file-trigger">选择备份文件</span>
+          <span class="backup-file-hint">支持 .json / .txt，选中后自动填入上方</span>
+          <input type="file" id="backup-file" accept=".json,application/json,text/plain" aria-labelledby="backup-file-label">
+        </label>
+      </div>
       <p class="dialog-message" id="backup-message" role="status" hidden></p>
     </div>
-    <div class="dialog-actions">
+    <div class="dialog-actions dialog-footer">
       <button class="button button--quiet" type="button" id="close-backup">关闭</button>
       <button class="button button--secondary" type="button" id="replace-backup">覆盖导入</button>
       <button class="button button--primary" type="button" id="merge-backup">合并导入</button>
@@ -350,7 +354,7 @@
     </form>
     <p class="dialog-message" id="catalog-message" role="status" hidden></p>
     <div class="catalog-list" id="raid-catalog-list"></div>
-    <div class="dialog-actions">
+    <div class="dialog-actions dialog-footer">
       <button class="button button--secondary" type="button" id="close-raid-catalog">关闭</button>
     </div>
   </dialog>
@@ -383,7 +387,7 @@
     <p class="dialog-message" id="recovery-scope-note">此浏览器保留最近 8 次批量变更的恢复点。</p>
     <p class="dialog-message" id="recovery-message" role="status"></p>
     <div class="recovery-list" id="recovery-list"></div>
-    <div class="dialog-actions"><button class="button button--secondary" type="button" id="close-recovery">关闭</button></div>
+    <div class="dialog-actions dialog-footer"><button class="button button--secondary" type="button" id="close-recovery">关闭</button></div>
   </dialog>
 
   <dialog class="dialog" id="raid-quota-dialog" aria-labelledby="raid-quota-title" aria-describedby="raid-quota-description">
@@ -450,12 +454,17 @@
                 <option value="raids">挑战统计</option>
                 <option value="servers">服务器列表</option>
                 <option value="account">账号登录</option>
+                <option value="auto">自动识别（仅 AI）</option>
               </select>
             </label>
             <button class="button button--quiet" type="button" id="roster-clear-images">清空截图</button>
           </div>
           <ul class="roster-images" id="roster-images" aria-label="截图与导入归属" hidden></ul>
           <div class="roster-recognize-actions">
+            <label class="roster-ai-provider" id="roster-ai-provider-field" hidden>
+              <span>AI 模型</span>
+              <select id="roster-ai-provider" aria-label="选择 AI 识别模型"></select>
+            </label>
             <button class="button button--secondary" type="button" id="recognize-roster-ai" hidden disabled>AI 精准识别</button>
             <button class="button button--primary" type="button" id="recognize-roster" disabled>识别截图</button>
           </div>
@@ -468,11 +477,13 @@
             <label class="roster-image-target"><span>账号</span><input type="text" data-image-account list="roster-account-options" maxlength="40" autocomplete="off" placeholder="沿用默认"></label>
             <label class="roster-image-target"><span>区服</span><input type="text" data-image-zone maxlength="40" autocomplete="off" placeholder="沿用默认"></label>
             <datalist data-image-zones></datalist>
+            <button class="button button--secondary roster-image-ai-btn" type="button" data-ai-rescan hidden>AI 识别</button>
           </li>
         </template>
         <p class="dialog-message" id="roster-status" role="status" hidden></p>
       </section>
-      <section class="roster-section" aria-label="默认归属与读数">
+      <p class="dialog-message" id="roster-account-only-hint" hidden>当前为纯账号导入，无需填写默认归属和读数。核对表里可直接把打码名改为易记别名（如「大号」「小号1」）。</p>
+      <section class="roster-section" id="roster-destination-section" aria-label="默认归属与读数">
         <div class="roster-destination">
           <label class="dialog-field" for="roster-account">
             <span>默认账号</span>
@@ -544,6 +555,7 @@
       <div class="dialog-actions roster-actions">
         <button class="button button--quiet" type="button" id="close-roster-import">关闭</button>
         <button class="button button--secondary" type="submit" id="preview-roster">预览</button>
+        <button class="button button--secondary" type="button" id="apply-roster-continue" hidden disabled>导入并继续录角色</button>
         <button class="button button--primary" type="button" id="apply-roster" disabled>确认导入</button>
       </div>
     </form>
@@ -622,6 +634,15 @@
           <input type="number" id="market-calc-rmb" min="0" step="any" inputmode="decimal" placeholder="例如 50">
         </label>
       </div>
+      <div class="market-presets-row">
+        <span>快捷数量</span>
+        <div class="tag-presets" id="market-calc-presets" role="group" aria-label="快捷数量预设">
+          <button type="button" class="tag-preset" data-coins="10">10万</button>
+          <button type="button" class="tag-preset" data-coins="50">50万</button>
+          <button type="button" class="tag-preset" data-coins="100">100万</button>
+          <button type="button" class="tag-preset" data-coins="500">500万</button>
+        </div>
+      </div>
       <div class="market-fee-row">
         <span>手续费</span>
         <div class="segmented-tabs" id="market-fee-tabs">
@@ -643,7 +664,7 @@
       <p class="dialog-message" id="market-chart-stats">正在加载历史走势…</p>
       <div class="market-chart-wrap" id="market-chart-wrap"></div>
     </div>
-    <div class="dialog-actions">
+    <div class="dialog-actions dialog-footer">
       <button class="button button--secondary" type="button" id="close-market-tools">关闭</button>
     </div>
   </dialog>
@@ -664,7 +685,7 @@
       <h3 class="stats-subheading">每日记录趋势</h3>
       <div class="stats-daily-chart" id="stats-daily-chart"></div>
     </div>
-    <div class="dialog-actions">
+    <div class="dialog-actions dialog-footer">
       <button class="button button--secondary" type="button" id="close-stats">关闭</button>
     </div>
   </dialog>

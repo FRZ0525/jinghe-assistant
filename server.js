@@ -6,6 +6,7 @@ const { readFile, stat } = require("node:fs/promises");
 const { createServer } = require("node:http");
 const { isIP } = require("node:net");
 const { dirname, join, resolve } = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { DatabaseSync } = require("node:sqlite");
 const { promisify } = require("node:util");
 const { createMarketQuotes, MarketQuotesUnavailable } = require("./market-quotes");
@@ -139,19 +140,44 @@ function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-async function readJson(request, limit) {
+async function readJson(request, limit, { deadline } = {}) {
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] || "")) {
     throw new RequestError(415, "请求需要使用 JSON 格式");
   }
   if (Number(request.headers["content-length"]) > limit) {
     throw new RequestError(413, "请求数据过大");
   }
-  const chunks = [];
-  let bytes = 0;
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    bytes += chunk.length;
-    if (bytes > limit) throw new RequestError(413, "请求数据过大");
-    chunks.push(chunk);
+  const readBody = async () => {
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+      bytes += chunk.length;
+      if (bytes > limit) throw new RequestError(413, "请求数据过大");
+      chunks.push(chunk);
+    }
+    return chunks;
+  };
+  let chunks;
+  if (Number.isFinite(deadline)) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) {
+      request.pause();
+      throw new RequestError(408, "请求读取超时，请重试");
+    }
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        request.pause();
+        reject(new RequestError(408, "请求读取超时，请重试"));
+      }, remaining);
+    });
+    try {
+      chunks = await Promise.race([readBody(), timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  } else {
+    chunks = await readBody();
   }
   let body;
   try {
@@ -807,7 +833,10 @@ function createSyncServer({
       const credentials = currentCredentials();
       const tokenHash = readSessionHash(request, cookieName, credentials);
       const authenticated = Boolean(tokenHash && getSession.get(tokenHash, Date.now()));
-      json(response, 200, { enabled: Boolean(visionOcr?.enabled), authenticated });
+      const providers = authenticated && Array.isArray(visionOcr?.providers)
+        ? visionOcr.providers.map(({ id, label }) => ({ id, label }))
+        : [];
+      json(response, 200, { enabled: Boolean(visionOcr?.enabled), authenticated, providers });
       return;
     }
     if (path === "/api/vision/recognize") {
@@ -842,11 +871,13 @@ function createSyncServer({
       }
       bucket.count += 1;
 
-      const body = await readJson(request, MAX_VISION_BYTES);
+      const startedAt = performance.now();
+      const deadline = startedAt + (visionOcr.totalTimeoutMs ?? 110_000);
+      const body = await readJson(request, MAX_VISION_BYTES, { deadline });
       if (typeof body.image !== "string" || !/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(body.image)) {
         throw new RequestError(400, "截图格式无效，请上传 PNG、JPG 或 WebP 图片");
       }
-      if (!["roles", "raids", "servers", "account"].includes(body.kind)) {
+      if (!["roles", "raids", "servers", "account", "auto"].includes(body.kind)) {
         throw new RequestError(400, "截图类型不正确");
       }
       if (!SERVER_IDS.includes(body.server)) {
@@ -855,17 +886,36 @@ function createSyncServer({
       const raidCatalog = Array.isArray(body.raidCatalog)
         ? body.raidCatalog.filter((name) => typeof name === "string").slice(0, 40)
         : [];
+      const knownCharacters = Array.isArray(body.knownCharacters)
+        ? body.knownCharacters.filter((name) => typeof name === "string").slice(0, 120)
+        : [];
+      const provider = typeof body.provider === "string" && body.provider.trim()
+        ? body.provider.trim().slice(0, 32)
+        : "auto";
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!response.writableEnded) abortController.abort();
+      };
+      response.on("close", onClose);
       try {
         const result = await visionOcr.recognize({
           image: body.image,
           kind: body.kind,
           server: body.server,
           raidCatalog,
+          knownCharacters,
+          provider,
+          signal: abortController.signal,
+          deadline,
         });
+        if (abortController.signal.aborted || response.destroyed) return;
         json(response, 200, result);
       } catch (error) {
+        if (abortController.signal.aborted && !response.writableEnded) return;
         if (error instanceof VisionOcrError) throw new RequestError(error.status, error.message);
         throw error;
+      } finally {
+        response.off("close", onClose);
       }
       return;
     }

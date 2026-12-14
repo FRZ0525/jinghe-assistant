@@ -126,7 +126,7 @@
     if (!recentLogin) return [];
     if (compactAccountText(heading.text) === "用户中心") {
       const displayName = mobileProfileName(surrounding.text);
-      return displayName ? [{ name: displayName, regions: [context], profileOnly: true }] : [];
+      return displayName ? [{ name: displayName, regions: [context] }] : [];
     }
     const accounts = [];
     for (const variants of rowVariants) {
@@ -175,12 +175,16 @@
       const id = JSON.stringify([row.account, row.zone, row.character].map(key));
       const previous = merged.get(id);
       if (previous) {
-        for (const [field, label] of [["level", "等级"], ["power", "战力"]]) {
+        for (const [field, label] of [["level", "等级"], ["power", "战力"], ["staminaDone", "今日体力"]]) {
           if (conflicts(previous, row, field)) {
-            throw new Error(row.character + " 的" + label + "有两个候选值（" + previous[field] + "、" + row[field] + "），请核对后保留一项。");
+            throw new Error(row.character + " 的" + label + "有两个候选值，请核对后保留一项。");
           }
         }
-        merged.set(id, { ...previous, ...row });
+        const combined = { ...previous, ...row };
+        if (previous.staminaDone !== undefined && row.staminaDone === undefined) {
+          combined.staminaDone = previous.staminaDone;
+        }
+        merged.set(id, combined);
       } else {
         merged.set(id, row);
       }
@@ -385,14 +389,20 @@
     const quotaText = get("roster-quota-text");
     const countBasis = get("roster-count-basis");
     const status = get("roster-status");
+    const accountOnlyHint = get("roster-account-only-hint");
+    const destinationSection = get("roster-destination-section");
     const preview = get("roster-preview");
     const apply = get("apply-roster");
+    const applyAndContinue = get("apply-roster-continue");
     const chooser = get("roster-screenshot");
     const chooseImages = get("roster-choose-images");
     const batchKind = get("roster-image-kind");
     const typeOptions = Array.from(batchKind.options).filter((option) => option.value);
     const recognize = get("recognize-roster");
     const recognizeAi = get("recognize-roster-ai");
+    const aiProviderField = get("roster-ai-provider-field");
+    const aiProviderSelect = get("roster-ai-provider");
+    const VISION_PROVIDER_STORAGE_KEY = "jinghe-vision-provider";
     const pasteImage = get("roster-paste-image");
     const queueStatus = get("roster-image-queue");
     const clearImages = get("roster-clear-images");
@@ -420,21 +430,127 @@
     let reviewRows = [];
     let reviewedBase;
     let defaultZoneEdited = false;
-    let visionStatus = { enabled: false, authenticated: false };
+    let visionStatus = { enabled: false, authenticated: false, providers: [] };
+    let visionStatusLoaded = false;
+    let visionStatusPromise = null;
+    let visionStatusSeq = 0;
+    let activeVisionAbort = null;
+    let visionRunSeq = 0;
+
+    function defaultImageKind() {
+      return visionStatus.enabled && visionStatus.authenticated ? "auto" : "roles";
+    }
+
+    function abortActiveVision() {
+      if (activeVisionAbort) {
+        activeVisionAbort.abort();
+        activeVisionAbort = null;
+      }
+    }
+
+    function readSavedVisionProvider() {
+      try {
+        return localStorage.getItem(VISION_PROVIDER_STORAGE_KEY) || "auto";
+      } catch {
+        return "auto";
+      }
+    }
+
+    function saveVisionProvider(value) {
+      try {
+        localStorage.setItem(VISION_PROVIDER_STORAGE_KEY, value);
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+    }
+
+    function syncVisionUi() {
+      const enabled = visionStatus.enabled;
+      const providers = Array.isArray(visionStatus.providers) ? visionStatus.providers : [];
+      if (recognizeAi) recognizeAi.hidden = !enabled;
+      if (aiProviderField && aiProviderSelect) {
+        if (enabled && visionStatus.authenticated && providers.length >= 1) {
+          const preferred = readSavedVisionProvider();
+          const options = providers.map(({ id, label }) => {
+            const option = document.createElement("option");
+            option.value = id;
+            option.textContent = label;
+            return option;
+          });
+          if (providers.length >= 2) {
+            const autoOption = document.createElement("option");
+            autoOption.value = "auto";
+            autoOption.textContent = "自动按序兜底";
+            options.unshift(autoOption);
+          }
+          aiProviderSelect.replaceChildren(...options);
+          const validChoice = preferred === "auto" || providers.some((item) => item.id === preferred);
+          if (providers.length >= 2) {
+            if (!validChoice) saveVisionProvider("auto");
+            aiProviderSelect.value = validChoice ? preferred : "auto";
+          } else {
+            aiProviderSelect.value = providers[0].id;
+          }
+          aiProviderField.hidden = false;
+        } else {
+          aiProviderField.hidden = true;
+          aiProviderSelect.replaceChildren();
+        }
+      }
+      for (const option of batchKind.options) {
+        if (option.value === "auto") {
+          option.hidden = !enabled;
+          option.disabled = !enabled;
+        }
+      }
+      for (const entry of imageQueue) {
+        if (entry.aiButton) entry.aiButton.hidden = !enabled;
+        const autoOpt = entry.select.querySelector('option[value="auto"]');
+        if (autoOpt) {
+          autoOpt.hidden = !enabled;
+          autoOpt.disabled = !enabled;
+        }
+        if (visionStatusLoaded && !entry.userPickedKind && !entry.scanned) {
+          entry.select.value = defaultImageKind();
+        } else if (!enabled && entry.select.value === "auto") {
+          entry.select.value = "roles";
+        }
+      }
+    }
 
     async function refreshVisionStatus() {
-      try {
-        const response = await fetch("/api/vision/status", { credentials: "same-origin", cache: "no-store" });
-        if (!response.ok) return;
-        const data = await response.json();
-        visionStatus = {
-          enabled: data?.enabled === true,
-          authenticated: data?.authenticated === true,
-        };
-      } catch {
-        visionStatus = { enabled: false, authenticated: false };
-      }
-      if (recognizeAi) recognizeAi.hidden = !visionStatus.enabled;
+      if (visionStatusPromise) return visionStatusPromise;
+      const statusSeq = ++visionStatusSeq;
+      const pending = (async () => {
+        try {
+          const response = await fetch("/api/vision/status", { credentials: "same-origin", cache: "no-store" });
+          if (statusSeq !== visionStatusSeq || !response.ok) return;
+          const data = await response.json();
+          if (statusSeq !== visionStatusSeq) return;
+          const providers = Array.isArray(data?.providers)
+            ? data.providers
+              .filter((item) => item && typeof item.id === "string" && typeof item.label === "string")
+              .map(({ id, label }) => ({ id, label }))
+            : [];
+          visionStatus = {
+            enabled: data?.enabled === true,
+            authenticated: data?.authenticated === true,
+            providers,
+          };
+          visionStatusLoaded = true;
+        } catch {
+          if (statusSeq !== visionStatusSeq) return;
+          visionStatus = { enabled: false, authenticated: false, providers: [] };
+          visionStatusLoaded = true;
+        } finally {
+          if (visionStatusPromise === pending) visionStatusPromise = null;
+        }
+        if (statusSeq !== visionStatusSeq) return;
+        syncVisionUi();
+        renderImageQueue();
+      })();
+      visionStatusPromise = pending;
+      return pending;
     }
 
     async function compressImageForVision(file) {
@@ -492,6 +608,13 @@
       }
     }
 
+    function syncAccountOnlyMode() {
+      const hasManualOther = Boolean(roleText.value.trim() || raidText.value.trim() || countText.value.trim() || quotaText.value.trim());
+      const accountOnly = imageQueue.length > 0 && imageQueue.every((entry) => entry.select.value === "account") && !hasManualOther;
+      if (destinationSection) destinationSection.hidden = accountOnly;
+      if (accountOnlyHint) accountOnlyHint.hidden = !accountOnly;
+    }
+
     function message(text) {
       status.textContent = text;
       status.hidden = !text;
@@ -508,13 +631,14 @@
       pasteImage.disabled = locked;
       recognize.disabled = empty || locked;
       if (recognizeAi) recognizeAi.disabled = empty || locked;
+      if (aiProviderSelect) aiProviderSelect.disabled = locked;
       chooseImages.disabled = locked;
       chooser.disabled = locked;
       batchKindField.hidden = imageQueue.length < 2;
       batchKind.disabled = locked;
       const firstKind = imageQueue[0]?.select.value;
       batchKind.value = imageQueue.every(({ select }) => select.value === firstKind) ? firstKind || "" : "";
-      imageQueue.forEach(({ thumbnail, select, remove, accountInput, zoneInput, scanned }, index) => {
+      imageQueue.forEach(({ thumbnail, select, remove, accountInput, zoneInput, aiButton, scanned }, index) => {
         const number = index + 1;
         thumbnail.alt = "第 " + number + " 张截图";
         select.setAttribute("aria-label", "第 " + number + " 张截图类型");
@@ -525,8 +649,15 @@
         zoneInput.setAttribute("aria-label", "第 " + number + " 张截图区服");
         accountInput.disabled = locked || select.value === "account";
         zoneInput.disabled = locked || select.value === "account";
+        if (aiButton) {
+          aiButton.hidden = !visionStatus.enabled;
+          aiButton.disabled = locked;
+          aiButton.textContent = scanned ? "AI 重扫" : "AI 识别";
+          aiButton.setAttribute("aria-label", (scanned ? "AI 重扫第 " : "AI 识别第 ") + number + " 张截图");
+        }
         select.closest("li").dataset.scanned = String(scanned);
       });
+      syncAccountOnlyMode();
     }
 
     function addImages(images) {
@@ -539,14 +670,21 @@
         const accountInput = card.querySelector("[data-image-account]");
         const zoneInput = card.querySelector("[data-image-zone]");
         const zoneOptions = card.querySelector("[data-image-zones]");
+        const aiButton = card.querySelector("[data-ai-rescan]");
         zoneOptions.id = "roster-image-zones-" + (++imageNumber);
         zoneInput.setAttribute("list", zoneOptions.id);
         const url = URL.createObjectURL(file);
         thumbnail.src = url;
         select.replaceChildren(...typeOptions.map((option) => option.cloneNode(true)));
-        select.value = "roles";
-        const entry = { file, url, thumbnail, select, remove, accountInput, zoneInput, zoneOptions, rows: [], scanned: false };
+        select.value = defaultImageKind();
+        const entry = { file, url, thumbnail, select, remove, accountInput, zoneInput, zoneOptions, aiButton, rows: [], scanned: false, userPickedKind: false };
+        if (aiButton) {
+          aiButton.addEventListener("click", () => {
+            void runAiRecognition([entry]);
+          });
+        }
         select.addEventListener("change", () => {
+          entry.userPickedKind = true;
           entry.rows = [];
           entry.scanned = false;
           renderImageQueue();
@@ -577,6 +715,7 @@
         imageList.append(card);
       }
       message("");
+      syncVisionUi();
       renderImageQueue();
       refreshTargets(false);
     }
@@ -594,6 +733,10 @@
     function invalidate() {
       preview.hidden = true;
       apply.disabled = true;
+      if (applyAndContinue) {
+        applyAndContinue.hidden = true;
+        applyAndContinue.disabled = true;
+      }
       reviewedBase = undefined;
     }
 
@@ -774,9 +917,20 @@
           destination += " / " + (target.unresolved ? "未选区服" : target.zone);
         }
         if (row.type === "role") {
-          current = savedRole ? profileText(savedRole) || "已有角色" : "未录入";
-          next = profileText({ ...savedRole, ...profile }) || character;
-          data = { account: target.account, zone: target.zone, character, ...profile };
+          const hasStamina = typeof row.value.staminaDone === "boolean";
+          current = savedRole ? profileText(savedRole, hasStamina) || "已有角色" : "未录入";
+          next = profileText({
+            ...savedRole,
+            ...profile,
+            ...(hasStamina ? { staminaDone: row.value.staminaDone } : {}),
+          }, hasStamina) || character;
+          data = {
+            account: target.account,
+            zone: target.zone,
+            character,
+            ...profile,
+            ...(hasStamina ? { staminaDone: row.value.staminaDone } : {}),
+          };
         } else {
           group.push(raid === null ? null : key(raid));
           const record = row.type === "count"
@@ -803,7 +957,7 @@
       for (const candidates of selected.values()) {
         if (candidates.length < 2) continue;
         const first = candidates[0];
-        const fields = first.row.type === "role" ? ["level", "power"] : ["numerator", "denominator"];
+        const fields = first.row.type === "role" ? ["level", "power", "staminaDone"] : ["numerator", "denominator"];
         const disputed = fields.some((field) => {
           const values = new Set(candidates.map(({ data }) => data[field]).filter((value) => value !== undefined));
           return values.size > 1;
@@ -1038,6 +1192,7 @@
           input.autocomplete = "off";
           input.spellcheck = false;
           if (field === "zone") input.placeholder = "按角色匹配";
+          else if (row.type === "account" && field === "name") input.placeholder = "可改为易记别名";
           input.addEventListener("input", (event) => {
             if (!event.isComposing) changeRow(item, field, input.value);
           });
@@ -1046,6 +1201,25 @@
           fieldLabel.append(input);
         }
         editCell.append(fieldLabel);
+      }
+      if (row.type === "role" && (typeof row.raw.staminaDone === "boolean" || typeof row.value.staminaDone === "boolean")) {
+        const staminaLabel = element("label", "", "roster-review-field");
+        staminaLabel.append(element("span", "今日体力"));
+        const staminaSelect = element("select", "", "roster-review-stamina-select");
+        for (const [optValue, optText] of [["", "不变"], ["done", "已清（0）"], ["pending", "未清"]]) {
+          const opt = document.createElement("option");
+          opt.value = optValue;
+          opt.textContent = optText;
+          staminaSelect.append(opt);
+        }
+        staminaSelect.value = row.value.staminaDone === true ? "done" : row.value.staminaDone === false ? "pending" : "";
+        staminaSelect.addEventListener("change", () => {
+          row.value.staminaDone = staminaSelect.value === "done" ? true : staminaSelect.value === "pending" ? false : undefined;
+          updateReview();
+          invalidate();
+        });
+        staminaLabel.append(staminaSelect);
+        editCell.append(staminaLabel);
       }
       const checkbox = element("input");
       checkbox.type = "checkbox";
@@ -1076,7 +1250,23 @@
       for (const [index, entry] of imageQueue.entries()) {
         if (!entry.rows.length) continue;
         const table = element("table", "", "roster-review-table");
-        table.append(element("caption", "第 " + (index + 1) + " 张 · " + entry.select.selectedOptions[0].textContent));
+        const caption = document.createElement("caption");
+        const captionRow = element("div", "", "roster-review-caption");
+        const captionTitle = element("span", "第 " + (index + 1) + " 张 · " + entry.select.selectedOptions[0].textContent);
+        const batchActions = element("div", "", "roster-review-batch-actions");
+        const setEntryIncluded = (included) => {
+          for (const row of entry.rows) row.included = included;
+          refreshTargets(false);
+          updateReview();
+          invalidate();
+        };
+        batchActions.append(
+          action("全选", () => setEntryIncluded(true)),
+          action("全不选", () => setEntryIncluded(false))
+        );
+        captionRow.append(captionTitle, batchActions);
+        caption.append(captionRow);
+        table.append(caption);
         const head = table.createTHead().insertRow();
         for (const label of ["来源与原读数", "核对内容", "现有值 → 导入值", "录入选择"]) {
           const heading = element("th", label);
@@ -1236,8 +1426,11 @@
         result.updatedCharacters || result.newRaids.length || result.enabledRaids.length || result.updatedRaids || result.quotas.length;
     }
 
-    function profileText(row) {
-      return [row.level && "等级 " + row.level, row.power && "战力 " + row.power].filter(Boolean).join(" · ");
+    function profileText(row, includeStamina = false) {
+      const staminaText = includeStamina && typeof row?.staminaDone === "boolean"
+        ? (row.staminaDone ? "体力已清" : "体力未清")
+        : "";
+      return [row.level && "等级 " + row.level, row.power && "战力 " + row.power, staminaText].filter(Boolean).join(" · ");
     }
 
     function review(result) {
@@ -1252,7 +1445,7 @@
       const rows = [
         ...result.newAccounts.map((name) => "账号 · " + name),
         ...result.roles.map((role) => {
-          const profile = profileText(role);
+          const profile = profileText(role, typeof role.staminaDone === "boolean");
           const text = [role.account, role.zone, role.character].join(" / ");
           return profile ? text + " · " + profile : text;
         }),
@@ -1275,7 +1468,15 @@
       groups.hidden = !destinations.length;
       preview.replaceChildren(heading, groups, list);
       preview.hidden = false;
-      apply.disabled = busy || !changed(result);
+      const canApply = !busy && Boolean(changed(result));
+      apply.disabled = !canApply;
+      if (applyAndContinue) {
+        const pureAccountResult = result.addedAccounts > 0
+          && !result.roles.length && !result.counts.length && !result.quotas.length
+          && !result.newRaids.length && !result.enabledRaids.length;
+        applyAndContinue.hidden = !pureAccountResult;
+        applyAndContinue.disabled = !(pureAccountResult && canApply);
+      }
       reviewedBase = JSON.stringify(getServer());
     }
 
@@ -1328,7 +1529,10 @@
       resetImages();
       refreshTargets(true);
       invalidate();
+      syncAccountOnlyMode();
       message("");
+      visionStatusSeq += 1;
+      visionStatusPromise = null;
       void refreshVisionStatus();
       dialog.showModal();
     });
@@ -1336,7 +1540,11 @@
     dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
     dialog.addEventListener("close", () => {
       session += 1;
+      visionRunSeq += 1;
+      visionStatusSeq += 1;
+      visionStatusPromise = null;
       readingClipboard = false;
+      abortActiveVision();
       resetImages();
     });
     clearImages.addEventListener("click", () => {
@@ -1352,6 +1560,7 @@
     batchKind.addEventListener("change", () => {
       if (!batchKind.value) return;
       for (const entry of imageQueue) {
+        entry.userPickedKind = true;
         if (entry.select.value === batchKind.value) continue;
         entry.select.value = batchKind.value;
         entry.rows = [];
@@ -1463,6 +1672,7 @@
       if (event.target === account || event.target === zone || event.target === accountText ||
           event.target === roleText || event.target === raidText || event.target === countText ||
           event.target === quotaText || event.target === countBasis) {
+        syncAccountOnlyMode();
         updateReview();
         invalidate();
       }
@@ -1490,7 +1700,7 @@
       }
     });
 
-    apply.addEventListener("click", async () => {
+    async function commitImport({ continueAfter = false } = {}) {
       if (apply.disabled || busy || saving) return;
       try {
         refreshDay();
@@ -1501,14 +1711,36 @@
         if (changed(result)) {
           saving = true;
           apply.disabled = true;
+          if (applyAndContinue) applyAndContinue.disabled = true;
           previewButton.disabled = true;
           closeButton.disabled = true;
           renderImageQueue();
           const saved = await commit(result.server);
           if (!saved) throw new Error("未能保存导入，请重试。");
           saveTarget(result.server.serverId, result.recent);
-          dialog.close();
-          notice("已导入。 " + summary(result));
+          if (continueAfter) {
+            resetImages();
+            accountText.value = "";
+            refreshTargets(false);
+            if (result.newAccounts.length === 1) {
+              account.value = result.newAccounts[0];
+              zone.value = "";
+              defaultZoneEdited = false;
+              refreshTargets(true);
+            } else {
+              account.value = "";
+              zone.value = "";
+              defaultZoneEdited = false;
+            }
+            invalidate();
+            syncAccountOnlyMode();
+            message("已导入 " + result.addedAccounts + " 个账号，可继续粘贴或拖入「角色列表 / 挑战统计」截图。");
+            notice("已导入。 " + summary(result));
+            (result.newAccounts.length === 1 ? pasteImage : account).focus();
+          } else {
+            dialog.close();
+            notice("已导入。 " + summary(result));
+          }
         } else {
           review(result);
           message("名单中没有可新增或更新的记录。");
@@ -1523,28 +1755,40 @@
         closeButton.disabled = false;
         renderImageQueue();
       }
+    }
+
+    apply.addEventListener("click", () => {
+      void commitImport({ continueAfter: false });
+    });
+    applyAndContinue?.addEventListener("click", () => {
+      void commitImport({ continueAfter: true });
     });
 
     recognize.addEventListener("click", async () => {
       if (busy || saving || readingClipboard || !imageQueue.length) return;
-      const files = imageQueue.filter((entry) => !entry.scanned);
-      if (!files.length) {
-        reviewTitle.focus();
-        message("当前截图已识别。可以继续添加截图或更改类型后重试。");
-        return;
-      }
+      const run = session;
+      const runToken = ++visionRunSeq;
       busy = true;
       renderImageQueue();
       previewButton.disabled = true;
-      invalidate();
-      const run = session;
       let found = 0;
       let failed = 0;
       let oriented = 0;
       const issues = [];
       try {
+        if (visionStatusPromise && imageQueue.some((entry) => !entry.userPickedKind && !entry.scanned)) {
+          try { await visionStatusPromise; } catch {}
+          if (!dialog.open || run !== session || visionRunSeq !== runToken) return;
+        }
+        const files = imageQueue.filter((entry) => !entry.scanned);
+        if (!files.length) {
+          reviewTitle.focus();
+          message("当前截图已识别。可以继续添加截图或更改类型后重试。");
+          return;
+        }
+        invalidate();
         for (const [index, entry] of files.entries()) {
-          if (!dialog.open || run !== session) break;
+          if (!dialog.open || run !== session || visionRunSeq !== runToken) break;
           const label = "第 " + (imageQueue.indexOf(entry) + 1) + " 张";
           const progress = (fraction) => {
             if (dialog.open && run === session) {
@@ -1555,6 +1799,10 @@
           try {
             const target = getServer();
             const kind = entry.select.value;
+            if (kind === "auto") {
+              issues.push(label + "设为「自动识别」，仅支持 AI 精准识别，请改选具体类型或点「AI 识别」。");
+              continue;
+            }
             const input = entry.ocrFile ?? entry.file;
             const image = await root.JingheRosterLayout.orientScreenshot(input, kind, (ratio) => progress(ratio * 0.18));
             if (!dialog.open || run !== session) break;
@@ -1582,8 +1830,8 @@
             console.warn("截图识别失败", error);
           }
         }
-        const rescanFailures = dialog.open && run === session ? await rescanNames(files, run) : 0;
-        if (dialog.open && run === session) {
+        const rescanFailures = dialog.open && run === session && visionRunSeq === runToken ? await rescanNames(files, run) : 0;
+        if (dialog.open && run === session && visionRunSeq === runToken) {
           const retry = rescanFailures ? "有 " + rescanFailures + " 张姓名复扫未完成，已保留首次读数。" : "";
           renderReview();
           const summary = found ? "已识别 " + found + " 条，请核对后预览。"
@@ -1592,59 +1840,111 @@
           message([summary, corrected, ...issues, retry].filter(Boolean).join(" "));
         }
       } finally {
-        busy = false;
-        renderImageQueue();
-        previewButton.disabled = false;
+        if (visionRunSeq === runToken) {
+          busy = false;
+          renderImageQueue();
+          previewButton.disabled = false;
+        }
       }
     });
 
-    recognizeAi?.addEventListener("click", async () => {
+    function knownCharacterNames(base, entry) {
+      const preferred = key(accountFor(entry));
+      const prioritized = [];
+      const fallback = [];
+      for (const acc of base.accounts ?? []) {
+        const bucket = preferred && key(acc.name) === preferred ? prioritized : fallback;
+        for (const z of acc.zones ?? []) {
+          for (const charItem of z.characters ?? []) {
+            if (charItem?.name) bucket.push(charItem.name);
+          }
+        }
+      }
+      return unique([...prioritized, ...fallback]).slice(0, 120);
+    }
+
+    async function runAiRecognition(targetEntries) {
       if (busy || saving || readingClipboard || !imageQueue.length) return;
-      await refreshVisionStatus();
-      if (!visionStatus.enabled) {
-        message("服务端未配置 AI 视觉识别接口。");
-        return;
-      }
-      if (!visionStatus.authenticated) {
-        message("请先在右上角「设备同步」登录后再使用 AI 精准识别。");
-        return;
-      }
-      const unscanned = imageQueue.filter((entry) => !entry.scanned);
-      const files = unscanned.length ? unscanned : imageQueue.slice();
+      const run = session;
+      const runToken = ++visionRunSeq;
+      const controller = new AbortController();
+      abortActiveVision();
+      activeVisionAbort = controller;
       busy = true;
       renderImageQueue();
       previewButton.disabled = true;
       invalidate();
-      const run = session;
       let found = 0;
       let failed = 0;
+      const usedProviders = new Set();
+      let usedFallback = false;
       const issues = [];
+      let files = [];
       try {
+        await refreshVisionStatus();
+        if (!dialog.open || run !== session || visionRunSeq !== runToken || controller.signal.aborted) return;
+        if (!visionStatus.enabled) {
+          message("服务端未配置 AI 视觉识别接口。");
+          return;
+        }
+        if (!visionStatus.authenticated) {
+          message("请先在右上角「设备同步」登录后再使用 AI 精准识别。");
+          return;
+        }
+        const unscanned = imageQueue.filter((entry) => !entry.scanned);
+        files = Array.isArray(targetEntries) && targetEntries.length
+          ? targetEntries.filter((entry) => imageQueue.includes(entry))
+          : (unscanned.length ? unscanned : imageQueue.slice());
+        if (!files.length) return;
+        if (files.some((entry) => entry.select.value === "account")) {
+          const confirmed = window.confirm("待识别截图中包含「账号登录」页面，可能含手机号或账号标识。确认将其上传至已配置的第三方 AI 视觉接口进行识别吗？");
+          if (!confirmed) {
+            message("已取消上传「账号登录」截图，可手动填写账号或改用本地识别。");
+            return;
+          }
+        }
+        const selectedProvider = (aiProviderField && !aiProviderField.hidden && aiProviderSelect?.value)
+          ? aiProviderSelect.value
+          : "auto";
         for (const [index, entry] of files.entries()) {
-          if (!dialog.open || run !== session) break;
+          if (!dialog.open || run !== session || controller.signal.aborted) break;
           const label = "第 " + (imageQueue.indexOf(entry) + 1) + " 张";
           message("AI 正在识别第 " + (index + 1) + "/" + files.length + " 张…");
           try {
             const target = getServer();
             const kind = entry.select.value;
             const imageDataUrl = await compressImageForVision(entry.ocrFile ?? entry.file);
-            if (!dialog.open || run !== session) break;
+            if (!dialog.open || run !== session || controller.signal.aborted) break;
             const response = await fetch("/api/vision/recognize", {
               method: "POST",
               headers: { "Content-Type": "application/json", Accept: "application/json" },
               credentials: "same-origin",
+              signal: controller.signal,
               body: JSON.stringify({
                 image: imageDataUrl,
                 kind,
                 server: target.serverId,
                 raidCatalog: tracker.getRaidCatalog(target).map((item) => item.name),
+                knownCharacters: knownCharacterNames(target, entry),
+                provider: selectedProvider,
               }),
             });
             const payload = await response.json().catch(() => null);
             if (!response.ok) {
               throw new Error(typeof payload?.error === "string" ? payload.error : "AI 识别请求失败");
             }
-            if (!dialog.open || run !== session) break;
+            if (!dialog.open || run !== session || controller.signal.aborted) break;
+            if (payload?.provider?.label) usedProviders.add(payload.provider.label);
+            if (payload?.provider?.fallback) usedFallback = true;
+            if (kind === "auto" && payload?.detectedKind === "other") {
+              entry.rows = [];
+              entry.scanned = false;
+              issues.push(label + "不是可录入界面（如大厅、商城或非晶核截图），已自动跳过。");
+              continue;
+            }
+            if (kind === "auto" && ["roles", "raids", "servers", "account"].includes(payload?.detectedKind)) {
+              entry.select.value = payload.detectedKind;
+            }
             const rows = recognizedRows(payload).map((row) => ({ ...row, nameConfidence: 95 }));
             entry.rows = rows;
             entry.scanned = rows.length > 0;
@@ -1654,21 +1954,36 @@
               issues.push(label + "按「" + kindName + "」未提取到有效条目，请检查截图类型。");
             }
           } catch (error) {
+            if (error?.name === "AbortError" || controller.signal.aborted) break;
             failed += 1;
             issues.push(label + "：" + (error.message || "AI 识别失败"));
           }
         }
-        if (dialog.open && run === session) {
+        if (dialog.open && run === session && !controller.signal.aborted) {
           renderReview();
-          const summary = found ? "AI 已识别 " + found + " 条，请核对后预览。"
-            : failed === files.length ? "AI 识别未完成。" : "AI 未识别出可录入的信息。";
+          const providerNote = usedProviders.size
+            ? "（命中：" + [...usedProviders].join(" / ") + (usedFallback ? "；已按顺序兜底" : "") + "）"
+            : "";
+          const summary = found ? "AI 已识别 " + found + " 条" + providerNote + "，请核对后预览。"
+            : failed === files.length ? "AI 识别未完成。" : "AI 未识别出可录入的信息" + providerNote + "。";
           message([summary, ...issues].filter(Boolean).join(" "));
         }
       } finally {
-        busy = false;
-        renderImageQueue();
-        previewButton.disabled = false;
+        if (activeVisionAbort === controller) activeVisionAbort = null;
+        if (visionRunSeq === runToken) {
+          busy = false;
+          renderImageQueue();
+          previewButton.disabled = false;
+        }
       }
+    }
+
+    aiProviderSelect?.addEventListener("change", () => {
+      if (aiProviderSelect.value) saveVisionProvider(aiProviderSelect.value);
+    });
+
+    recognizeAi?.addEventListener("click", () => {
+      void runAiRecognition();
     });
   }
 
