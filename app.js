@@ -1,7 +1,8 @@
 "use strict";
 
 const Tracker = window.Tracker;
-const STORAGE_KEY = "jinghe-assistant-v2";
+const STORAGE_KEY = "jinghe-assistant-v" + Tracker.SYNC_SCHEMA;
+const PREVIOUS_STORAGE_KEY = "jinghe-assistant-v2";
 const LEGACY_STORAGE_KEY = "jinghe-assistant-v1";
 const UI_KEY = "jinghe-assistant-ui-v1";
 const FONT_KEY = "jinghe-assistant-font-v1";
@@ -65,7 +66,10 @@ state.activeServer = "regular";
 function readState(allowLegacy = false) {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    const legacy = saved === null && allowLegacy ? localStorage.getItem(LEGACY_STORAGE_KEY) : null;
+    // Keep old tabs from rewriting this tab’s data through storage events.
+    const legacy = saved === null && allowLegacy
+      ? localStorage.getItem(PREVIOUS_STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY)
+      : null;
     const records = saved ?? legacy;
     const parsed = records === null ? Tracker.createAppState() : Tracker.normalizeAppState(JSON.parse(records));
     needsMigration = legacy !== null;

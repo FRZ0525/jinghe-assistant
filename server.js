@@ -768,6 +768,15 @@ function createSyncServer({
     }
     const serialized = normalizeData(body.data);
     const row = transaction(() => {
+      // A legacy tab can read the newest revision, discard unfamiliar fields,
+      // and PUT it straight back. The revision check alone cannot catch that.
+      if (request.headers["x-jinghe-schema"] !== String(Tracker.SYNC_SCHEMA)) {
+        const current = getState.get();
+        if (current.revision !== body.revision) return null;
+        if (current.data && Tracker.profileOmissions(JSON.parse(current.data), JSON.parse(serialized)).length) {
+          throw new RequestError(412, "角色资料已升级，请刷新所有打开的晶核助手页面后再同步");
+        }
+      }
       const updated = updateState.get(serialized, body.revision);
       if (!updated) return null;
       insertHistory.run(updated.revision, Date.now(), updated.data);

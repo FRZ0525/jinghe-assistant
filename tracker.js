@@ -7,6 +7,7 @@
   root.Tracker = tracker;
 })(typeof globalThis !== "undefined" ? globalThis : this, function createTracker() {
   const DAILY_RESET_HOUR = 6;
+  const SYNC_SCHEMA = 3;
   const ATTEMPT_MIN = 1;
   const ATTEMPT_MAX = 10;
   const ACCOUNT_LIMIT = 100;
@@ -845,6 +846,34 @@
 
   function serverZones(server) {
     return server.accounts.flatMap((account) => account.zones);
+  }
+
+  // Compare normalized records by sibling ID, not by display name or array
+  // position. A legacy tab can omit fields even at the latest revision.
+  function profileOmissions(previous, next) {
+    const missing = [];
+    const byId = (rows) => new Map((rows || []).map((row) => [row.id, row]));
+    function check(before, after, key) {
+      if (before[key] !== undefined && after?.[key] === undefined) missing.push([before, key]);
+    }
+    for (const [id, server] of Object.entries(previous?.servers || {})) {
+      const accounts = byId(next.servers[id]?.accounts);
+      for (const account of server.accounts) {
+        const zones = byId(accounts.get(account.id)?.zones);
+        for (const zone of account.zones) {
+          const target = zones.get(zone.id);
+          check(zone, target, "grandAnthemExpiresAt");
+          const characters = byId(target?.characters);
+          for (const character of zone.characters) {
+            const other = characters.get(character.id);
+            check(character, other, "uid");
+            check(character, other, "resistance");
+            check(character, other, "smallAnthemExpiresAt");
+          }
+        }
+      }
+    }
+    return missing;
   }
 
   function summarize(serverState, { repeatable = false } = {}) {
@@ -1754,6 +1783,8 @@
 
   return {
     DAILY_RESET_HOUR: DAILY_RESET_HOUR,
+    SYNC_SCHEMA,
+    profileOmissions,
     ACCOUNT_LIMIT: ACCOUNT_LIMIT,
     CHARACTER_LIMIT: CHARACTER_LIMIT,
     BACKUP_LIMIT: BACKUP_LIMIT,

@@ -374,7 +374,76 @@ test("index.html static asset ?v= hashes match disk bytes and icon assets are ve
   assert.equal(iconMatches.length, 3, "Expected favicon, apple-touch-icon, and brand-icon to reference versioned app-icon.png");
 });
 
-test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
+test("upgrading a stripped legacy cache preserves profiles, offline edits and subsequent intentional clears", async () => {
+  const source = readFileSync(join(__dirname, "../sync-client.js"), "utf8");
+  const oldKey = "jinghe-assistant-sync-checkpoint-v1";
+  const { dailyDate, dailyResetHour, servers } = Tracker.ensureDailyReset(Tracker.createAppState()).state;
+  const account = Tracker.createAccount("主号", "regular");
+  const character = Tracker.createCharacter("角色", servers.regular.activeRaids, 3);
+  account.zones[0].characters.push(character);
+  servers.regular.accounts.push(account);
+  const stripped = { dailyDate, dailyResetHour, servers };
+  const full = structuredClone(stripped);
+  const zoneOf = (data) => data.servers.regular.accounts[0].zones[0];
+  zoneOf(full).grandAnthemExpiresAt = Date.now() + 86400000;
+  Object.assign(zoneOf(full).characters[0], {
+    uid: "00123456", resistance: 5600, smallAnthemExpiresAt: Date.now() + 7200000,
+  });
+
+  for (const lostReply of [false, true]) {
+    let remote = { revision: 2, data: full };
+    const legacy = JSON.stringify({
+      savedAt: 1,
+      base: lostReply ? { revision: 1, data: stripped } : remote,
+      pending: lostReply ? { revision: 1, data: full } : { revision: 2, data: stripped },
+    });
+    const cache = new Map([[oldKey, legacy]]);
+    let local = structuredClone(stripped);
+    zoneOf(local).characters[0].note = "离线记录";
+    const writes = [];
+    let tick;
+    const node = {
+      dataset: {}, addEventListener() {}, setAttribute() {}, replaceChildren() {},
+      querySelector() { return {}; }, querySelectorAll() { return []; },
+    };
+    const document = { getElementById: () => node, addEventListener() {} };
+    const window = {
+      Tracker, JingheSyncMerge: SyncMerge, navigator: {}, location: { hash: "" }, addEventListener() {},
+      localStorage: { getItem: (key) => cache.get(key) ?? null, setItem: (key, value) => cache.set(key, value) },
+      setTimeout(fn, ms) { if (ms < 15000) tick = fn; }, clearTimeout() {},
+      async fetch(path, options) {
+        if (path === "/api/sync/status") return Response.json({ authenticated: true });
+        if (options.method === "PUT") {
+          writes.push(options.headers["X-Jinghe-Schema"]);
+          remote = { revision: remote.revision + 1, data: JSON.parse(options.body).data };
+        }
+        return Response.json(remote);
+      },
+    };
+    runInNewContext(source, { window, document, AbortController, URLSearchParams, Date });
+    const sync = window.JingheSync.mount({
+      getSnapshot: () => local,
+      applySnapshot: (data) => { local = data; return true; },
+    });
+    tick();
+    await new Promise(setImmediate);
+    const expected = structuredClone(full);
+    zoneOf(expected).characters[0].note = "离线记录";
+    assert.deepEqual(remote.data, expected);
+    assert.deepEqual(writes, [String(Tracker.SYNC_SCHEMA)]);
+    assert.equal(cache.get(oldKey), legacy);
+    assert.equal(cache.size, 2);
+
+    delete zoneOf(local).characters[0].uid;
+    sync.localChanged();
+    tick();
+    await new Promise(setImmediate);
+    delete zoneOf(expected).characters[0].uid;
+    assert.deepEqual(remote.data, expected);
+  }
+});
+
+test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
   const swSource = readFileSync(join(__dirname, "../sw.js"), "utf8");
   const iconHash = createHash("sha256").update(readFileSync(join(__dirname, "../assets/app-icon.png"))).digest("hex").slice(0, 12);
   const listeners = new Map();
@@ -384,7 +453,7 @@ test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, an
       ["https://jinghe.test/styles.css?v=test12345678", "OTHER_APP_CSS"],
       ["/foo", "keep"],
     ])],
-    ["jinghe-assistant-shell-v12", new Map([["/", "old"]])],
+    ["jinghe-assistant-shell-v13", new Map([["/", "old"]])],
   ]);
   const waitPromises = [];
   const self = {
@@ -398,7 +467,7 @@ test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, an
       if (!cacheStore.has(name)) cacheStore.set(name, new Map());
       const bucket = cacheStore.get(name);
       return {
-        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v13" && u === "/" ? "JINGHE_V13_HTML" : "precached"); },
+        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v14" && u === "/" ? "JINGHE_V14_HTML" : "precached"); },
         async put(req, res) { bucket.set(typeof req === "string" ? req : req.url, res); },
         async match(req) { return bucket.get(typeof req === "string" ? req : req.url); },
       };
@@ -428,16 +497,16 @@ test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, an
     listeners.get("install")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  const v13Bucket = cacheStore.get("jinghe-assistant-shell-v13");
-  assert.ok(v13Bucket, "Expected jinghe-assistant-shell-v13 cache to be created");
-  assert.equal(v13Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
+  const v14Bucket = cacheStore.get("jinghe-assistant-shell-v14");
+  assert.ok(v14Bucket, "Expected jinghe-assistant-shell-v14 cache to be created");
+  assert.equal(v14Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
 
   await new Promise((resolve) => {
     const ev = { waitUntil(p) { waitPromises.push(p); resolve(p); } };
     listeners.get("activate")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  assert.equal(cacheStore.has("jinghe-assistant-shell-v12"), false, "Old app shell cache should be deleted");
+  assert.equal(cacheStore.has("jinghe-assistant-shell-v13"), false, "Old app shell cache should be deleted");
   assert.equal(cacheStore.has("other-app-v1"), true, "Unrelated same-origin caches must be preserved");
 
   let responded;
@@ -453,7 +522,7 @@ test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, an
   assert.ok(waitPromises.length >= 1, "Cache put should be registered via event.waitUntil");
   await Promise.all(waitPromises.splice(0));
   assert.equal(fetchCalls.length, 1, "Same-URL asset in other-app-v1 must not short-circuit jinghe cache");
-  assert.ok(v13Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
+  assert.ok(v14Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
 
   failNetwork = true;
   let offlineNav;
@@ -465,7 +534,7 @@ test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, an
     };
     listeners.get("fetch")(ev);
   });
-  assert.equal(await offlineNav, "JINGHE_V13_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
+  assert.equal(await offlineNav, "JINGHE_V14_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
 });
 
 test("features.js handles daily trend empty/zero states, market presets, and trend chart edge cases", async () => {

@@ -6,8 +6,10 @@
   const SSE_POLL_DELAY = 30000;
   const EDIT_DELAY = 350;
   const MAX_RETRY_DELAY = 60000;
-  const CHECKPOINT_KEY = "jinghe-assistant-sync-checkpoint-v1";
+  const CHECKPOINT_DB = "jinghe-assistant-sync-checkpoint-v1";
   const CHECKPOINT_STORE = "checkpoints";
+  const CHECKPOINT_ID = "state-v" + window.Tracker.SYNC_SCHEMA;
+  const CHECKPOINT_KEY = CHECKPOINT_DB + "-" + CHECKPOINT_ID;
   let databasePromise;
 
   class SyncError extends Error {
@@ -23,7 +25,7 @@
   function openDatabase() {
     if (databasePromise) return databasePromise;
     databasePromise = new Promise((resolve, reject) => {
-      const request = window.indexedDB.open(CHECKPOINT_KEY, 1);
+      const request = window.indexedDB.open(CHECKPOINT_DB, 1);
       request.onupgradeneeded = () => request.result.createObjectStore(CHECKPOINT_STORE);
       request.onsuccess = () => {
         const database = request.result;
@@ -42,13 +44,13 @@
     return databasePromise;
   }
 
-  async function databaseCheckpoint(value) {
+  async function databaseCheckpoint(id, value) {
     const database = await openDatabase();
     return await new Promise((resolve, reject) => {
       const writing = value !== undefined;
       const transaction = database.transaction(CHECKPOINT_STORE, writing ? "readwrite" : "readonly");
       const store = transaction.objectStore(CHECKPOINT_STORE);
-      const request = writing ? store.put(value, "state") : store.get("state");
+      const request = writing ? store.put(value, id) : store.get(id);
       transaction.oncomplete = () => resolve(request.result);
       transaction.onabort = () => reject(transaction.error);
       transaction.onerror = () => reject(transaction.error);
@@ -73,16 +75,22 @@
     return { revision: version.revision, data: version.data === null ? null : snapshotFields(version.data) };
   }
 
-  async function readCheckpoint() {
+  async function latestCheckpoint(key, id) {
     let cached = null;
     try {
-      cached = JSON.parse(window.localStorage.getItem(CHECKPOINT_KEY));
+      cached = JSON.parse(window.localStorage.getItem(key));
     } catch {
       // LocalStorage is optional when the browser supports IndexedDB.
     }
-    const stored = await databaseCheckpoint().catch(() => null);
-    const latest = (cached?.savedAt || 0) >= (stored?.savedAt || 0) ? cached : stored;
+    const stored = await databaseCheckpoint(id).catch(() => null);
+    return (cached?.savedAt || 0) >= (stored?.savedAt || 0) ? cached : stored;
+  }
+
+  async function readCheckpoint() {
+    const current = await latestCheckpoint(CHECKPOINT_KEY, CHECKPOINT_ID);
+    const latest = current || await latestCheckpoint(CHECKPOINT_DB, "state");
     return {
+      legacy: !current && Boolean(latest),
       base: usableVersion(latest?.base) ? canonicalVersion(latest.base) : null,
       pending: usableVersion(latest?.pending) && latest.pending.data !== null ? canonicalVersion(latest.pending) : null,
     };
@@ -91,7 +99,7 @@
   async function saveCheckpoint(base, pending) {
     const checkpoint = { base, pending, savedAt: Date.now() };
     try {
-      await databaseCheckpoint(checkpoint);
+      await databaseCheckpoint(CHECKPOINT_ID, checkpoint);
       try { window.localStorage.removeItem(CHECKPOINT_KEY); } catch {}
     } catch {
       try { window.localStorage.setItem(CHECKPOINT_KEY, JSON.stringify(checkpoint)); } catch {}
@@ -103,6 +111,7 @@
     const timer = window.setTimeout(() => controller.abort(), 15000);
     try {
       const headers = { Accept: "application/json", ...extraHeaders };
+      if (path === "state" && method === "PUT") headers["X-Jinghe-Schema"] = String(window.Tracker.SYNC_SCHEMA);
       if (body !== undefined) headers["Content-Type"] = "application/json";
       const response = await window.fetch("/api/sync/" + path, {
         method,
@@ -369,7 +378,7 @@
     }
 
     async function remember(base, pending = null) {
-      if (sameVersion(checkpoint.base, base) && sameVersion(checkpoint.pending, pending)) return;
+      if (!checkpoint.legacy && sameVersion(checkpoint.base, base) && sameVersion(checkpoint.pending, pending)) return;
       checkpoint = { base, pending };
       await saveCheckpoint(base, pending);
     }
@@ -412,6 +421,13 @@
       const selected = choice && sameConflictDraft(choice, draft) ? choice.prefer : "";
       if (known) {
         const todayBase = alignToday(base.data, now);
+        // Old tabs could cache a full server response alongside a stripped
+        // local record. On migration, omissions are not intentional clears.
+        if (checkpoint.legacy && todayBase) {
+          for (const [record, key] of window.Tracker.profileOmissions(todayBase, todayLocal)) {
+            delete record[key];
+          }
+        }
         if (model.same(todayRemote, todayBase)) return { data: todayLocal };
         if (model.same(todayLocal, todayBase) || (todayBase === null && model.isEmpty(todayLocal))) {
           return { data: todayRemote };
@@ -452,8 +468,10 @@
     async function reconcile(remote, choice) {
       const pending = checkpoint.pending;
       if (pending && remote.revision > pending.revision && model.same(pending.data, remote.data)) {
-        // A request whose reply was lost may already have reached the server.
-        await remember(remote);
+        // The server already received the pending write. Do not mark an old
+        // cache as upgraded until the local copy has also been reconciled.
+        if (checkpoint.legacy) checkpoint = { base: remote, pending: null, legacy: true };
+        else await remember(remote);
       }
 
       const local = localSnapshot();

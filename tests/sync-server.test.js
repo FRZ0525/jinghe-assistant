@@ -270,6 +270,53 @@ test("writes are normalized, checked and protected by an atomic revision", async
   assert.deepEqual(await (await service.request("/api/sync/state", { cookie })).json(), first);
 });
 
+test("an old page cannot strip profile fields even after reading the newest sync revision", async (t) => {
+  const service = await listen();
+  t.after(() => service.close());
+  const cookie = (await logIn(service)).split(";")[0];
+  const path = "/api/sync/state";
+  const put = (revision, data, schema) => service.request(path, {
+    method: "PUT", cookie, data: { revision, data },
+    headers: { Origin: origin, ...(schema ? { "X-Jinghe-Schema": String(schema) } : {}) },
+  });
+  const data = stateWithProgress("主账号");
+  const zone = data.servers.regular.accounts[0].zones[0];
+  zone.grandAnthemExpiresAt = Date.now() + 3 * 86_400_000;
+  Object.assign(zone.characters[0], {
+    uid: "00123456", resistance: 5350, smallAnthemExpiresAt: Date.now() + 86_400_000,
+  });
+  const first = await put(0, data, Tracker.SYNC_SCHEMA);
+  assert.equal(first.status, 200);
+  const saved = await first.json();
+  const legacy = structuredClone(saved.data);
+  const oldZone = legacy.servers.regular.accounts[0].zones[0];
+  const oldCharacter = oldZone.characters[0];
+  delete oldZone.grandAnthemExpiresAt;
+  delete oldCharacter.uid;
+  delete oldCharacter.resistance;
+  delete oldCharacter.smallAnthemExpiresAt;
+
+  assert.equal((await put(0, legacy)).status, 409);
+  const rejected = await put(saved.revision, legacy);
+  assert.equal(rejected.status, 412);
+  assert.match((await rejected.json()).error, /刷新/);
+  assert.deepEqual(await (await service.request(path, { cookie })).json(), saved);
+  const history = await (await service.request("/api/sync/history", { cookie })).json();
+  assert.equal(history.items.length, 1);
+
+  // A previous release that keeps all four fields can still update progress.
+  const compatible = structuredClone(saved.data);
+  compatible.servers.regular.accounts[0].zones[0].characters[0].staminaDone = false;
+  assert.equal((await put(1, compatible)).status, 200);
+  const partial = structuredClone(compatible);
+  delete partial.servers.regular.accounts[0].zones[0].characters[0].resistance;
+  assert.equal((await put(2, partial, Tracker.SYNC_SCHEMA - 1)).status, 412);
+  oldCharacter.staminaDone = false;
+  const cleared = await put(2, legacy, Tracker.SYNC_SCHEMA);
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(await cleared.json(), { revision: 3, data: legacy });
+});
+
 test("sessions store only hashes and progress persists across restart", async () => {
   const folder = await mkdtemp(join(tmpdir(), "jinghe-sync-test-"));
   const dbPath = join(folder, "test.sqlite");
