@@ -160,9 +160,119 @@
     if (!document.hidden) refreshOverview();
   }, 30000);
 
-  // 4. 角色资料编辑（职业 / 标签 / 备注 / 归档 / 忽略团本）
+  // 4. 角色资料编辑（职业 / 抗魔 / 赞歌 / 标签 / 备注 / 归档 / 忽略团本）
   const charDialog = byId("character-edit-dialog");
+  const zoneAnthemDialog = byId("zone-anthem-dialog");
   let charEditRef = null;
+  let zoneAnthemRef = null;
+  let charSmallAnthemDirty = false;
+  let charGrandAnthemDirty = false;
+
+  const anthemDateTime = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+
+  function anthemStatusText(expiresAt, now = Date.now()) {
+    const info = Tracker.getAnthemState(expiresAt, now);
+    if (!info) return "未设置";
+    const endLabel = anthemDateTime.format(info.expiresAt);
+    if (info.expired) return "已过期（" + endLabel + "）";
+    return "剩 " + info.detailText + " · 至 " + endLabel;
+  }
+
+  const MAX_ANTHEM_DAYS = Tracker.ANTHEM_MAX_DAYS || 7;
+  const MAX_ANTHEM_HOURS = Tracker.ANTHEM_MAX_HOURS || (MAX_ANTHEM_DAYS * 24);
+
+  function fillAnthemInputs(daysId, hoursId, statusId, expiresAt, now = Date.now()) {
+    const daysEl = byId(daysId);
+    const hoursEl = byId(hoursId);
+    const statusEl = byId(statusId);
+    const info = Tracker.getAnthemState(expiresAt, now);
+    if (daysEl && hoursEl) {
+      if (info && info.active) {
+        const totalHours = Math.min(MAX_ANTHEM_HOURS, Math.ceil(info.remainingMs / 3_600_000));
+        daysEl.value = String(Math.floor(totalHours / 24));
+        hoursEl.value = String(totalHours % 24);
+      } else {
+        daysEl.value = "";
+        hoursEl.value = "";
+      }
+    }
+    if (statusEl) {
+      statusEl.textContent = anthemStatusText(expiresAt, now);
+      statusEl.dataset.state = !info ? "empty" : info.expired ? "expired" : info.expiringSoon ? "soon" : "active";
+    }
+  }
+
+  function parseAnthemInputs(daysId, hoursId, label) {
+    const daysRaw = (byId(daysId)?.value || "").trim();
+    const hoursRaw = (byId(hoursId)?.value || "").trim();
+    if (!daysRaw && !hoursRaw) return { clear: true };
+    const days = daysRaw ? Number(daysRaw) : 0;
+    const hours = hoursRaw ? Number(hoursRaw) : 0;
+    if (!Number.isInteger(days) || days < 0 || days > MAX_ANTHEM_DAYS) {
+      return { error: label + "剩余天数须为 0 到 " + MAX_ANTHEM_DAYS + " 的整数。" };
+    }
+    if (!Number.isInteger(hours) || hours < 0 || hours > 23) {
+      return { error: label + "剩余小时须为 0 到 23 的整数。" };
+    }
+    const totalHours = days * 24 + hours;
+    if (totalHours > MAX_ANTHEM_HOURS) {
+      return { error: label + "最多 " + MAX_ANTHEM_DAYS + " 天（7 天 0 小时）。" };
+    }
+    if (totalHours === 0) return { clear: true };
+    return { expiresAt: Date.now() + totalHours * 3_600_000 };
+  }
+
+  function previewAnthemInputs(daysId, hoursId, statusId) {
+    const statusEl = byId(statusId);
+    if (!statusEl) return;
+    const parsed = parseAnthemInputs(daysId, hoursId, "赞歌");
+    if (parsed.error) {
+      statusEl.textContent = parsed.error.replace(/。$/, "");
+      statusEl.dataset.state = "expired";
+    } else if (parsed.clear) {
+      statusEl.textContent = "保存后清除";
+      statusEl.dataset.state = "empty";
+    } else {
+      statusEl.textContent = "预计 " + anthemStatusText(parsed.expiresAt);
+      statusEl.dataset.state = parsed.expiresAt - Date.now() <= 86_400_000 ? "soon" : "active";
+    }
+  }
+
+  function bindAnthemControlGroup(groupKey, daysId, hoursId, statusId, onDirty) {
+    const mark = () => {
+      if (onDirty) onDirty();
+      previewAnthemInputs(daysId, hoursId, statusId);
+    };
+    byId(daysId)?.addEventListener("input", mark);
+    byId(hoursId)?.addEventListener("input", mark);
+    const presets = document.querySelector?.('[data-anthem-presets="' + groupKey + '"]');
+    presets?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button");
+      if (!btn) return;
+      const daysEl = byId(daysId);
+      const hoursEl = byId(hoursId);
+      if (!daysEl || !hoursEl) return;
+      if (btn.dataset.clear) {
+        daysEl.value = "";
+        hoursEl.value = "";
+      } else if (btn.dataset.days) {
+        daysEl.value = btn.dataset.days;
+        hoursEl.value = "0";
+      }
+      mark();
+    });
+  }
+
+  bindAnthemControlGroup("char-small", "char-small-anthem-days", "char-small-anthem-hours", "char-small-anthem-status", () => { charSmallAnthemDirty = true; });
+  bindAnthemControlGroup("char-grand", "char-grand-anthem-days", "char-grand-anthem-hours", "char-grand-anthem-status", () => { charGrandAnthemDirty = true; });
+  bindAnthemControlGroup("zone-grand", "zone-anthem-days", "zone-anthem-hours", "zone-anthem-status");
 
   function parseTagsInput(raw) {
     const seen = new Set();
@@ -206,11 +316,22 @@
     if (!entry.character) return;
     charEditRef = ref;
     const ch = entry.character;
-    byId("char-edit-title").textContent = "编辑角色「" + ch.name + "」";
-    byId("char-edit-name").value = ch.name || "";
+    const zone = entry.zone;
+    const identity = Tracker.getCharacterIdentity(ch);
+    charSmallAnthemDirty = false;
+    charGrandAnthemDirty = false;
+    byId("char-edit-title").textContent = "编辑角色「" + identity.name + "」";
+    byId("char-edit-name").value = identity.name || ch.name || "";
+    if (byId("char-edit-uid")) byId("char-edit-uid").value = identity.uid || "";
     byId("char-edit-job").value = ch.job || "";
     byId("char-edit-level").value = ch.level ? String(ch.level) : "";
+    if (byId("char-edit-resistance")) byId("char-edit-resistance").value = ch.resistance ? String(ch.resistance) : "";
     byId("char-edit-power").value = ch.power || "";
+    if (byId("char-grand-anthem-label")) {
+      byId("char-grand-anthem-label").textContent = "大赞歌（" + (zone?.name || "该区") + "共享）";
+    }
+    fillAnthemInputs("char-small-anthem-days", "char-small-anthem-hours", "char-small-anthem-status", ch.smallAnthemExpiresAt);
+    fillAnthemInputs("char-grand-anthem-days", "char-grand-anthem-hours", "char-grand-anthem-status", zone?.grandAnthemExpiresAt);
     byId("char-edit-tags").value = Array.isArray(ch.tags) ? ch.tags.join(", ") : "";
     byId("char-edit-note").value = ch.note || "";
     byId("char-edit-archived").checked = Tracker.isCharacterArchived(ch);
@@ -239,8 +360,10 @@
     if (!api || !charEditRef) return;
     const errorEl = byId("char-edit-error");
     const name = byId("char-edit-name").value.trim();
+    const uidRaw = (byId("char-edit-uid")?.value || "").trim();
     const job = byId("char-edit-job").value.trim().slice(0, 20);
     const levelRaw = byId("char-edit-level").value.trim();
+    const resistanceRaw = (byId("char-edit-resistance")?.value || "").trim();
     const powerRaw = byId("char-edit-power").value.trim();
     const tags = parseTagsInput(byId("char-edit-tags").value);
     const note = byId("char-edit-note").value.trim().slice(0, 80);
@@ -254,11 +377,23 @@
       return;
     }
     const profileInput = {};
+    if (uidRaw) profileInput.uid = uidRaw;
     if (levelRaw) profileInput.level = levelRaw;
+    if (resistanceRaw) profileInput.resistance = resistanceRaw;
     if (powerRaw) profileInput.power = powerRaw;
     const profile = Tracker.normalizeCharacterProfile(profileInput);
+    if (uidRaw && profile.uid === undefined) {
+      errorEl.textContent = "UID 仅支持数字、字母、下划线或连字符，最多 24 位。";
+      errorEl.hidden = false;
+      return;
+    }
     if (levelRaw && profile.level === undefined) {
       errorEl.textContent = "等级须为大于等于 1 的整数。";
+      errorEl.hidden = false;
+      return;
+    }
+    if (resistanceRaw && profile.resistance === undefined) {
+      errorEl.textContent = "抗魔须为 1 到 9999999 的正整数。";
       errorEl.hidden = false;
       return;
     }
@@ -267,13 +402,33 @@
       errorEl.hidden = false;
       return;
     }
+    const smallAnthem = charSmallAnthemDirty
+      ? parseAnthemInputs("char-small-anthem-days", "char-small-anthem-hours", "小赞歌")
+      : null;
+    if (smallAnthem?.error) {
+      errorEl.textContent = smallAnthem.error;
+      errorEl.hidden = false;
+      return;
+    }
+    const grandAnthem = charGrandAnthemDirty
+      ? parseAnthemInputs("char-grand-anthem-days", "char-grand-anthem-hours", "大赞歌")
+      : null;
+    if (grandAnthem?.error) {
+      errorEl.textContent = grandAnthem.error;
+      errorEl.hidden = false;
+      return;
+    }
 
     api.editRecord(() => {
-      const { character } = api.records(charEditRef);
+      const { zone, character } = api.records(charEditRef);
       if (!character) return;
       character.name = name;
+      if (profile.uid !== undefined) character.uid = profile.uid;
+      else delete character.uid;
       if (profile.level !== undefined) character.level = profile.level;
       else delete character.level;
+      if (profile.resistance !== undefined) character.resistance = profile.resistance;
+      else delete character.resistance;
       if (profile.power !== undefined) character.power = profile.power;
       else delete character.power;
       if (job) character.job = job;
@@ -286,8 +441,51 @@
       else delete character.archived;
       if (ignoredRaids.length) character.ignoredRaids = ignoredRaids;
       else delete character.ignoredRaids;
+      if (smallAnthem) {
+        if (smallAnthem.clear) delete character.smallAnthemExpiresAt;
+        else character.smallAnthemExpiresAt = smallAnthem.expiresAt;
+      }
+      if (grandAnthem && zone) {
+        if (grandAnthem.clear) delete zone.grandAnthemExpiresAt;
+        else zone.grandAnthemExpiresAt = grandAnthem.expiresAt;
+      }
     }, "角色资料已更新");
     charDialog.close();
+  });
+
+  function openZoneAnthemEdit(ref) {
+    const api = app();
+    if (!api || !zoneAnthemDialog) return;
+    const entry = api.records(ref);
+    if (!entry.zone) return;
+    zoneAnthemRef = ref;
+    byId("zone-anthem-title").textContent = "大赞歌 · " + entry.zone.name;
+    byId("zone-anthem-desc").textContent = "账号「" + entry.account.name + "」的「" + entry.zone.name + "」所有角色共享大赞歌，剩余时间自动倒计时。";
+    fillAnthemInputs("zone-anthem-days", "zone-anthem-hours", "zone-anthem-status", entry.zone.grandAnthemExpiresAt);
+    byId("zone-anthem-error").hidden = true;
+    zoneAnthemDialog.showModal();
+  }
+
+  byId("close-zone-anthem")?.addEventListener("click", () => zoneAnthemDialog.close());
+  zoneAnthemDialog?.addEventListener("close", () => { zoneAnthemRef = null; });
+  byId("zone-anthem-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const api = app();
+    if (!api || !zoneAnthemRef) return;
+    const errorEl = byId("zone-anthem-error");
+    const parsed = parseAnthemInputs("zone-anthem-days", "zone-anthem-hours", "大赞歌");
+    if (parsed.error) {
+      errorEl.textContent = parsed.error;
+      errorEl.hidden = false;
+      return;
+    }
+    api.editRecord(() => {
+      const { zone } = api.records(zoneAnthemRef);
+      if (!zone) return;
+      if (parsed.clear) delete zone.grandAnthemExpiresAt;
+      else zone.grandAnthemExpiresAt = parsed.expiresAt;
+    }, parsed.clear ? "已清除区服大赞歌" : "区服大赞歌已更新");
+    zoneAnthemDialog.close();
   });
 
   // 5. 行情换算器与历史走势图（不展示大区/区服名）
@@ -902,6 +1100,7 @@
 
   window.JingheFeatures = {
     openCharacterEdit,
+    openZoneAnthemEdit,
     openStatsDialog,
     renderTasksPanel,
     tasksSummaryText,

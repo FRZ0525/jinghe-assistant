@@ -12,11 +12,14 @@
   const ACCOUNT_LIMIT = 100;
   const CHARACTER_LIMIT = 1000;
   const ROSTER_NAME_LIMIT = 40;
+  const UID_LIMIT = 24;
   const JOB_LIMIT = 20;
   const TAG_LIMIT = 16;
   const TAGS_MAX = 5;
   const NOTE_LIMIT = 80;
   const CUSTOM_TASK_LIMIT = 50;
+  const ANTHEM_MAX_DAYS = 7;
+  const ANTHEM_MAX_HOURS = ANTHEM_MAX_DAYS * 24;
   const ACTIVITY_LOG_LIMIT = 60;
   const BACKUP_LIMIT = 4000000;
   const DEFAULT_ZONE_NAME = "默认区";
@@ -523,18 +526,94 @@
       : "";
   }
 
+  function normalizeAnthemExpiry(value) {
+    const num = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+    return Number.isSafeInteger(num) && num > 0 && num <= 8_640_000_000_000_000 ? num : undefined;
+  }
+
+  function formatAnthemRemaining(remainingMs) {
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) return "已过期";
+    if (remainingMs < 3_600_000) {
+      return Math.max(1, Math.ceil(remainingMs / 60_000)) + "分";
+    }
+    const totalHours = Math.ceil(remainingMs / 3_600_000);
+    const days = Math.floor(totalHours / 24);
+    const hours = totalHours % 24;
+    if (days > 0) return days + "天" + (hours ? hours + "时" : "");
+    return hours + "时";
+  }
+
+  function getAnthemState(expiresAt, now = Date.now()) {
+    const expiry = normalizeAnthemExpiry(expiresAt);
+    if (!expiry) return null;
+    const remainingMs = expiry - now;
+    const active = remainingMs > 0;
+    const text = formatAnthemRemaining(remainingMs);
+    return {
+      expiresAt: expiry,
+      remainingMs,
+      active,
+      expired: !active,
+      expiringSoon: active && remainingMs <= 86_400_000,
+      shortText: text,
+      detailText: text,
+    };
+  }
+
+  function getCharacterAnthem(zone, character, now = Date.now()) {
+    const grand = getAnthemState(zone?.grandAnthemExpiresAt, now);
+    const small = getAnthemState(character?.smallAnthemExpiresAt, now);
+    return {
+      grand,
+      small,
+      hasActive: Boolean(grand?.active || small?.active),
+      hasAny: Boolean(grand || small),
+    };
+  }
+
+  function normalizeCharacterUid(value) {
+    const raw = profileText(value).replace(/^uid\s*[:：]?\s*/i, "").replace(/\s+/g, "");
+    if (!raw) return undefined;
+    return /^[A-Za-z0-9_-]{1,24}$/.test(raw) && raw.length <= UID_LIMIT ? raw : undefined;
+  }
+
+  function splitCharacterName(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    const match = /^(.+?)\s*(?:\((\d{6,})\)|（(\d{6,})）)$/.exec(text);
+    return match
+      ? { name: match[1].trim(), uid: match[2] || match[3] }
+      : { name: text, uid: "" };
+  }
+
+  function getCharacterIdentity(character) {
+    const parsed = splitCharacterName(character?.name);
+    const explicit = normalizeCharacterUid(character?.uid);
+    const name = explicit && parsed.uid && explicit !== parsed.uid
+      ? String(character?.name || "").trim()
+      : parsed.name || String(character?.name || "").trim();
+    return { name, uid: explicit || parsed.uid || "" };
+  }
+
   function normalizeCharacterProfile(value) {
     const profile = {};
+    const uid = normalizeCharacterUid(value?.uid);
     const level = profileText(value?.level);
     const power = profileText(value?.power)
       .replace(/萬/g, "万")
       .replace(/億/g, "亿")
       .replace(/\s+(?=[万亿兆])/g, "");
+    const resistance = profileText(value?.resistance).replace(/,/g, "");
+    if (uid !== undefined) {
+      profile.uid = uid;
+    }
     if (/^\d+$/.test(level) && Number.isSafeInteger(Number(level)) && Number(level) >= 1) {
       profile.level = Number(level);
     }
     if (/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?[万亿兆]?$/.test(power)) {
       profile.power = power;
+    }
+    if (/^\d+$/.test(resistance) && Number.isSafeInteger(Number(resistance)) && Number(resistance) >= 1 && Number(resistance) <= 9_999_999) {
+      profile.resistance = Number(resistance);
     }
     return profile;
   }
@@ -563,6 +642,10 @@
     }
     if (value?.archived === true) {
       meta.archived = true;
+    }
+    const smallAnthemExpiresAt = normalizeAnthemExpiry(value?.smallAnthemExpiresAt);
+    if (smallAnthemExpiresAt) {
+      meta.smallAnthemExpiresAt = smallAnthemExpiresAt;
     }
     if (Array.isArray(value?.ignoredRaids) && Array.isArray(activeRaids)) {
       const byName = new Map(activeRaids.map((name) => [raidNameKey(name), name]));
@@ -701,13 +784,17 @@
           id,
           name: normalizeName(account.name, "账号" + (accountIndex + 1)),
           ...(raidQuota ? { raidQuota } : {}),
-          zones: normalizeSiblings(sourceZones, "zone", (zone, zoneId, zoneIndex) => ({
-            id: zoneId,
-            name: normalizeName(zone.name, "区服" + (zoneIndex + 1)),
-            characters: normalizeSiblings(zone.characters, "character", (character, characterId, index) =>
-              normalizeCharacter(character, characterId, index, activeRaids, maxAttempts, quotaRaids)
-            ),
-          })),
+          zones: normalizeSiblings(sourceZones, "zone", (zone, zoneId, zoneIndex) => {
+            const grandAnthemExpiresAt = normalizeAnthemExpiry(zone?.grandAnthemExpiresAt);
+            return {
+              id: zoneId,
+              name: normalizeName(zone.name, "区服" + (zoneIndex + 1)),
+              ...(grandAnthemExpiresAt ? { grandAnthemExpiresAt } : {}),
+              characters: normalizeSiblings(zone.characters, "character", (character, characterId, index) =>
+                normalizeCharacter(character, characterId, index, activeRaids, maxAttempts, quotaRaids)
+              ),
+            };
+          }),
         };
       }),
     };
@@ -1275,8 +1362,14 @@
 
   function validateRosterProfile(fields, location) {
     const profile = normalizeCharacterProfile(fields);
+    if (fields.uid !== undefined && profile.uid === undefined) {
+      throw new Error(location + "UID 仅支持数字、字母、下划线或连字符，最多 24 位");
+    }
     if (fields.level !== undefined && profile.level === undefined) {
       throw new Error(location + "等级须为大于等于 1 的整数");
+    }
+    if (fields.resistance !== undefined && profile.resistance === undefined) {
+      throw new Error(location + "抗魔须为 1 到 9999999 的正整数");
     }
     if (fields.power !== undefined && profile.power === undefined) {
       throw new Error(location + "战力格式无效，请填写数字，可带小数、千分位逗号或万、亿单位");
@@ -1298,12 +1391,13 @@
     const fields = {};
     const plain = [];
     for (const [index, part] of line.split(/[|｜]/).entries()) {
-      const metadata = index > 0 && part.match(/^\s*(等级|战力)\s*[：:]\s*(.*)$/);
+      const metadata = index > 0 && part.match(/^\s*(UID|等级|抗魔|战力)\s*[：:]\s*(.*)$/i);
       if (!metadata) {
         plain.push(part);
         continue;
       }
-      const key = metadata[1] === "等级" ? "level" : "power";
+      const tag = metadata[1].toUpperCase();
+      const key = tag === "UID" ? "uid" : tag === "等级" ? "level" : tag === "抗魔" ? "resistance" : "power";
       if (fields[key] !== undefined) throw new Error(location + metadata[1] + "只能填写一次");
       fields[key] = metadata[2].trim();
     }
@@ -1329,7 +1423,7 @@
       if (label) {
         const name = label[2].trim();
         if (label[1] === "账号" || label[1] === "区服") {
-          if (Object.keys(fields).length) throw new Error(location + "等级、战力请填在角色行");
+          if (Object.keys(fields).length) throw new Error(location + "UID、等级、抗魔、战力请填在角色行");
           validateRosterName(name, label[1] + "名称", location);
           if (label[1] === "账号") {
             account = name;
@@ -1609,6 +1703,9 @@
           added.characters += importedZone.characters.length;
           continue;
         }
+        if (!zone.grandAnthemExpiresAt && importedZone.grandAnthemExpiresAt) {
+          zone.grandAnthemExpiresAt = importedZone.grandAnthemExpiresAt;
+        }
         for (const character of importedZone.characters) {
           if (findMatch(zone.characters, character)) continue;
           zone.characters.push(character);
@@ -1661,6 +1758,8 @@
     CHARACTER_LIMIT: CHARACTER_LIMIT,
     BACKUP_LIMIT: BACKUP_LIMIT,
     DEFAULT_ZONE_NAME: DEFAULT_ZONE_NAME,
+    ANTHEM_MAX_DAYS: ANTHEM_MAX_DAYS,
+    ANTHEM_MAX_HOURS: ANTHEM_MAX_HOURS,
     ACCOUNT_TOTAL_ATTEMPTS: ACCOUNT_TOTAL_ATTEMPTS,
     getServerDef: getServerDef,
     getRaidMode: getRaidMode,
@@ -1672,6 +1771,13 @@
     createId: createId,
     createCharacter: createCharacter,
     normalizeCharacterProfile: normalizeCharacterProfile,
+    normalizeCharacterUid: normalizeCharacterUid,
+    splitCharacterName: splitCharacterName,
+    getCharacterIdentity: getCharacterIdentity,
+    normalizeAnthemExpiry: normalizeAnthemExpiry,
+    formatAnthemRemaining: formatAnthemRemaining,
+    getAnthemState: getAnthemState,
+    getCharacterAnthem: getCharacterAnthem,
     parseRosterText: parseRosterText,
     importRoster: importRoster,
     parseRaidCountText: parseRaidCountText,

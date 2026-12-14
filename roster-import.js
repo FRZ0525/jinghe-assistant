@@ -175,7 +175,7 @@
       const id = JSON.stringify([row.account, row.zone, row.character].map(key));
       const previous = merged.get(id);
       if (previous) {
-        for (const [field, label] of [["level", "等级"], ["power", "战力"], ["staminaDone", "今日体力"]]) {
+        for (const [field, label] of [["uid", "UID"], ["level", "等级"], ["resistance", "抗魔"], ["power", "战力"], ["staminaDone", "今日体力"]]) {
           if (conflicts(previous, row, field)) {
             throw new Error(row.character + " 的" + label + "有两个候选值，请核对后保留一项。");
           }
@@ -1430,7 +1430,13 @@
       const staminaText = includeStamina && typeof row?.staminaDone === "boolean"
         ? (row.staminaDone ? "体力已清" : "体力未清")
         : "";
-      return [row.level && "等级 " + row.level, row.power && "战力 " + row.power, staminaText].filter(Boolean).join(" · ");
+      return [
+        row.uid && "UID " + row.uid,
+        row.level && "等级 " + row.level,
+        row.resistance && "抗魔 " + row.resistance,
+        row.power && "战力 " + row.power,
+        staminaText,
+      ].filter(Boolean).join(" · ");
     }
 
     function review(result) {

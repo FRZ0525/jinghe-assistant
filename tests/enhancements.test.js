@@ -374,7 +374,7 @@ test("index.html static asset ?v= hashes match disk bytes and icon assets are ve
   assert.equal(iconMatches.length, 3, "Expected favicon, apple-touch-icon, and brand-icon to reference versioned app-icon.png");
 });
 
-test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
+test("sw.js v13 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
   const swSource = readFileSync(join(__dirname, "../sw.js"), "utf8");
   const iconHash = createHash("sha256").update(readFileSync(join(__dirname, "../assets/app-icon.png"))).digest("hex").slice(0, 12);
   const listeners = new Map();
@@ -384,7 +384,7 @@ test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, an
       ["https://jinghe.test/styles.css?v=test12345678", "OTHER_APP_CSS"],
       ["/foo", "keep"],
     ])],
-    ["jinghe-assistant-shell-v9", new Map([["/", "old"]])],
+    ["jinghe-assistant-shell-v12", new Map([["/", "old"]])],
   ]);
   const waitPromises = [];
   const self = {
@@ -398,7 +398,7 @@ test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, an
       if (!cacheStore.has(name)) cacheStore.set(name, new Map());
       const bucket = cacheStore.get(name);
       return {
-        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v10" && u === "/" ? "JINGHE_V10_HTML" : "precached"); },
+        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v13" && u === "/" ? "JINGHE_V13_HTML" : "precached"); },
         async put(req, res) { bucket.set(typeof req === "string" ? req : req.url, res); },
         async match(req) { return bucket.get(typeof req === "string" ? req : req.url); },
       };
@@ -428,16 +428,16 @@ test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, an
     listeners.get("install")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  const v10Bucket = cacheStore.get("jinghe-assistant-shell-v10");
-  assert.ok(v10Bucket, "Expected jinghe-assistant-shell-v10 cache to be created");
-  assert.equal(v10Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
+  const v13Bucket = cacheStore.get("jinghe-assistant-shell-v13");
+  assert.ok(v13Bucket, "Expected jinghe-assistant-shell-v13 cache to be created");
+  assert.equal(v13Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
 
   await new Promise((resolve) => {
     const ev = { waitUntil(p) { waitPromises.push(p); resolve(p); } };
     listeners.get("activate")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  assert.equal(cacheStore.has("jinghe-assistant-shell-v9"), false, "Old app shell cache should be deleted");
+  assert.equal(cacheStore.has("jinghe-assistant-shell-v12"), false, "Old app shell cache should be deleted");
   assert.equal(cacheStore.has("other-app-v1"), true, "Unrelated same-origin caches must be preserved");
 
   let responded;
@@ -453,7 +453,7 @@ test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, an
   assert.ok(waitPromises.length >= 1, "Cache put should be registered via event.waitUntil");
   await Promise.all(waitPromises.splice(0));
   assert.equal(fetchCalls.length, 1, "Same-URL asset in other-app-v1 must not short-circuit jinghe cache");
-  assert.ok(v10Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
+  assert.ok(v13Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
 
   failNetwork = true;
   let offlineNav;
@@ -465,7 +465,7 @@ test("sw.js v10 precaches versioned icon, scopes cleanup to app cache prefix, an
     };
     listeners.get("fetch")(ev);
   });
-  assert.equal(await offlineNav, "JINGHE_V10_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
+  assert.equal(await offlineNav, "JINGHE_V13_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
 });
 
 test("features.js handles daily trend empty/zero states, market presets, and trend chart edge cases", async () => {
@@ -753,4 +753,110 @@ test("features.js handles daily trend empty/zero states, market presets, and tre
     assert.ok(Number.isFinite(Number(hit.getAttribute("cx"))));
     assert.ok(Number.isFinite(Number(hit.getAttribute("cy"))));
   }
+});
+
+test("tracker and sync-merge handle character resistance, zone-shared grand anthem (max 7d), and per-role small anthem", () => {
+  assert.equal(Tracker.ANTHEM_MAX_DAYS, 7);
+  assert.equal(Tracker.ANTHEM_MAX_HOURS, 168);
+  const now = Date.parse("2026-12-14T10:00:00Z");
+  const grandExpiry = now + (5 * 24 + 12) * 3_600_000;
+  const smallExpiry = now + 18 * 3_600_000;
+  const expiredAt = now - 3_600_000;
+
+  const base = Tracker.createAppState();
+  base.dailyDate = "2026-12-14";
+  const account = Tracker.createAccount("主号", "regular");
+  account.zones[0].name = "惊奇乐园01服";
+  account.zones[0].grandAnthemExpiresAt = grandExpiry;
+  const c1 = Tracker.createCharacter("大号", base.servers.regular.activeRaids, 3);
+  c1.resistance = 5400;
+  c1.smallAnthemExpiresAt = smallExpiry;
+  const c2 = Tracker.createCharacter("小号", base.servers.regular.activeRaids, 3);
+  c2.resistance = 4200;
+  account.zones[0].characters.push(c1, c2);
+  const z2 = Tracker.createZone("惊奇乐园02服");
+  const c3 = Tracker.createCharacter("二区号", base.servers.regular.activeRaids, 3);
+  c3.smallAnthemExpiresAt = expiredAt;
+  z2.characters.push(c3);
+  account.zones.push(z2);
+  base.servers.regular.accounts.push(account);
+
+  const normalized = Tracker.normalizeAppState(base);
+  const nz1 = normalized.servers.regular.accounts[0].zones[0];
+  const nz2 = normalized.servers.regular.accounts[0].zones[1];
+  assert.equal(nz1.grandAnthemExpiresAt, grandExpiry);
+  assert.equal(nz2.grandAnthemExpiresAt, undefined);
+  assert.equal(nz1.characters[0].resistance, 5400);
+  assert.equal(nz1.characters[0].smallAnthemExpiresAt, smallExpiry);
+  assert.equal(nz1.characters[1].resistance, 4200);
+  assert.equal(nz1.characters[1].smallAnthemExpiresAt, undefined);
+
+  // Grand anthem is shared across all roles in zone 1, but not zone 2; small anthem only applies to c1
+  const a1 = Tracker.getCharacterAnthem(nz1, nz1.characters[0], now);
+  const a2 = Tracker.getCharacterAnthem(nz1, nz1.characters[1], now);
+  const a3 = Tracker.getCharacterAnthem(nz2, nz2.characters[0], now);
+  assert.equal(a1.hasActive, true);
+  assert.equal(a1.grand.shortText, "5天12时");
+  assert.equal(a1.grand.detailText, "5天12时");
+  assert.equal(a1.grand.expiringSoon, false);
+  assert.equal(a1.small.expiringSoon, true);
+  assert.equal(a1.small.shortText, "18时");
+  assert.equal(a2.hasActive, true);
+  assert.equal(a2.grand.active, true);
+  assert.equal(a2.small, null);
+  assert.equal(a3.hasActive, false);
+  assert.equal(a3.grand, null);
+  assert.equal(a3.small.expired, true);
+  assert.equal(a3.small.shortText, "已过期");
+
+  // Invalid resistance is dropped
+  const bad = Tracker.normalizeCharacterProfile({ resistance: "-50" });
+  assert.equal(bad.resistance, undefined);
+  assert.equal(Tracker.normalizeCharacterProfile({ resistance: "5,280" }).resistance, 5280);
+
+  // 3-way sync merge merges independent resistance and zone grand anthem edits cleanly
+  const local = structuredClone(normalized);
+  const remote = structuredClone(normalized);
+  local.servers.regular.accounts[0].zones[0].characters[1].resistance = 4600;
+  remote.servers.regular.accounts[0].zones[0].grandAnthemExpiresAt = grandExpiry + 30 * 86_400_000;
+  const merged = SyncMerge.merge(normalized, local, remote);
+  assert.equal(merged.conflicts.length, 0);
+  assert.equal(merged.data.servers.regular.accounts[0].zones[0].characters[1].resistance, 4600);
+  assert.equal(merged.data.servers.regular.accounts[0].zones[0].grandAnthemExpiresAt, grandExpiry + 30 * 86_400_000);
+});
+
+test("tracker and sync-merge handle dedicated character uid, legacy suffix parsing, and roster import", () => {
+  // Explicit uid normalization preserves leading zeros and strips optional UID: prefix
+  assert.equal(Tracker.normalizeCharacterUid("00123456"), "00123456");
+  assert.equal(Tracker.normalizeCharacterUid("UID: 35074212"), "35074212");
+  assert.equal(Tracker.normalizeCharacterUid("invalid@uid"), undefined);
+
+  // Legacy suffix and dedicated uid identity resolution
+  assert.deepEqual(Tracker.getCharacterIdentity({ name: "DD滴滴哒(35074212)" }), { name: "DD滴滴哒", uid: "35074212" });
+  assert.deepEqual(Tracker.getCharacterIdentity({ name: "新角色", uid: "00998877" }), { name: "新角色", uid: "00998877" });
+
+  // Roster text import supports UID and 抗魔 metadata fields
+  const parsed = Tracker.parseRosterText("主号 | 一区 | 霜伶小号 | UID:00887766 | 抗魔:5800 | 等级:70", {});
+  assert.equal(parsed[0].uid, "00887766");
+  assert.equal(parsed[0].resistance, 5800);
+  assert.equal(parsed[0].level, 70);
+
+  const server = Tracker.createServerState("regular");
+  const imported = Tracker.importRoster(server, parsed);
+  const savedChar = imported.server.accounts[0].zones[0].characters[0];
+  assert.equal(savedChar.name, "霜伶小号");
+  assert.equal(savedChar.uid, "00887766");
+  assert.equal(savedChar.resistance, 5800);
+
+  // Sync merge handles independent uid and resistance edits without conflict
+  const base = Tracker.createAppState();
+  base.servers.regular = imported.server;
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+  local.servers.regular.accounts[0].zones[0].characters[0].uid = "11223344";
+  remote.servers.regular.accounts[0].zones[0].characters[0].resistance = 6100;
+  const merged = SyncMerge.merge(base, local, remote);
+  assert.equal(merged.conflicts.length, 0);
+  assert.equal(merged.data.servers.regular.accounts[0].zones[0].characters[0].uid, "11223344");
+  assert.equal(merged.data.servers.regular.accounts[0].zones[0].characters[0].resistance, 6100);
 });

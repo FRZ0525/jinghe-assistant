@@ -11,17 +11,17 @@
   <link rel="apple-touch-icon" href="./assets/app-icon.png?v=13039d4a5d06">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./assets/fonts/fonts.css?v=242dfb3fb40b">
-  <link rel="stylesheet" href="./styles.css?v=a343008c0204">
-  <script src="./tracker.js?v=dfcc6d849288" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=9114aff54e66">
+  <script src="./tracker.js?v=fdcab16bdd26" defer></script>
   <script src="./roster-ocr.js?v=15f9b2670f87" defer></script>
   <script src="./roster-layout.js?v=8d29df622f48" defer></script>
-  <script src="./roster-import.js?v=2aef5b2112dc" defer></script>
-  <script src="./sync-merge.js?v=1148621f68ed" defer></script>
+  <script src="./roster-import.js?v=ad6a5ffff042" defer></script>
+  <script src="./sync-merge.js?v=f631ca94d288" defer></script>
   <script src="./sync-client.js?v=502cc56d2de3" defer></script>
   <script src="./market-client.js?v=98b3512592de" defer></script>
   <script src="./recovery.js?v=71e2038f114a" defer></script>
-  <script src="./app.js?v=515bd3f0c3bb" defer></script>
-  <script src="./features.js?v=e9157217adb0" defer></script>
+  <script src="./app.js?v=f08e08455381" defer></script>
+  <script src="./features.js?v=1532a8e275ea" defer></script>
 </head>
 <body data-server="regular">
   <div class="app-shell">
@@ -148,6 +148,7 @@
             <select class="role-sort" id="role-sort" aria-label="角色排序方式">
               <option value="default">默认顺序</option>
               <option value="power">战力从高到低</option>
+              <option value="resistance">抗魔从高到低</option>
               <option value="level">等级从高到低</option>
               <option value="pending">待办优先</option>
             </select>
@@ -276,6 +277,10 @@
       <label class="dialog-field" id="name-field" hidden>
         <span id="name-label"></span>
         <input type="text" id="name-input" maxlength="40" autocomplete="off">
+      </label>
+      <label class="dialog-field" id="uid-field" hidden>
+        <span id="uid-label">UID（可选）</span>
+        <input type="text" id="uid-input" maxlength="24" inputmode="numeric" autocomplete="off" placeholder="例如 35074212（多个角色时留空）">
       </label>
       <label class="dialog-field" id="choice-field" hidden>
         <span id="choice-label"></span>
@@ -604,7 +609,7 @@
         </div>
         <label class="dialog-field" for="roster-text">
           <span>角色清单</span>
-          <small id="roster-role-help">每行一个角色，可选填等级和战力。整批角色使用上面选的账号和区服，也可以在行内写「账号 | 区服 | 角色」。例如：角色名 | 等级:70 | 战力:23.5万</small>
+          <small id="roster-role-help">每行一个角色，可选填 UID、等级、抗魔和战力。整批角色使用上面选的账号和区服，也可以在行内写「账号 | 区服 | 角色」。例如：角色名 | UID:35074212 | 等级:70 | 抗魔:5400 | 战力:23.5万</small>
           <textarea id="roster-text" rows="3" aria-describedby="roster-role-help" spellcheck="false"></textarea>
         </label>
         <label class="dialog-field" for="roster-raid-text">
@@ -643,8 +648,14 @@
           <input type="text" id="char-edit-name" maxlength="40" autocomplete="off" required>
         </label>
         <label class="dialog-field">
+          <span>UID</span>
+          <input type="text" id="char-edit-uid" maxlength="24" inputmode="numeric" autocomplete="off" placeholder="例如 35074212（可选）">
+        </label>
+      </div>
+      <div class="char-edit-grid char-edit-grid--quad">
+        <label class="dialog-field">
           <span>职业</span>
-          <input type="text" id="char-edit-job" list="job-presets" maxlength="20" autocomplete="off" placeholder="例如 魔剑士、赏金猎人">
+          <input type="text" id="char-edit-job" list="job-presets" maxlength="20" autocomplete="off" placeholder="例如 魔剑士">
           <datalist id="job-presets">
             <option value="魔剑士"><option value="狂战士"><option value="魔导师"><option value="元素师">
             <option value="诡术师"><option value="赏金猎人"><option value="枪炮师"><option value="剑侍">
@@ -652,16 +663,64 @@
             <option value="发明家"><option value="霜伶">
           </datalist>
         </label>
-      </div>
-      <div class="char-edit-grid char-edit-grid--compact">
         <label class="dialog-field">
           <span>等级</span>
           <input type="number" id="char-edit-level" min="1" max="999" step="1" inputmode="numeric" placeholder="可选">
         </label>
         <label class="dialog-field">
+          <span>抗魔</span>
+          <input type="number" id="char-edit-resistance" min="1" max="9999999" step="1" inputmode="numeric" placeholder="例如 5200">
+        </label>
+        <label class="dialog-field">
           <span>战力</span>
           <input type="text" id="char-edit-power" maxlength="24" autocomplete="off" placeholder="例如 23.5万">
         </label>
+      </div>
+      <div class="dialog-section anthem-editor-section">
+        <div class="anthem-editor-group" data-anthem-group="small">
+          <div class="anthem-editor-head">
+            <strong>小赞歌（仅当前角色）</strong>
+            <small class="anthem-editor-status" id="char-small-anthem-status">未设置</small>
+          </div>
+          <div class="anthem-editor-controls">
+            <label class="anthem-num-field">
+              <input type="number" id="char-small-anthem-days" min="0" max="7" step="1" inputmode="numeric" placeholder="0" aria-label="小赞歌剩余天数">
+              <span>天</span>
+            </label>
+            <label class="anthem-num-field">
+              <input type="number" id="char-small-anthem-hours" min="0" max="23" step="1" inputmode="numeric" placeholder="0" aria-label="小赞歌剩余小时">
+              <span>时</span>
+            </label>
+            <div class="tag-presets anthem-presets" data-anthem-presets="char-small">
+              <button type="button" class="tag-preset" data-days="7">7天</button>
+              <button type="button" class="tag-preset" data-days="3">3天</button>
+              <button type="button" class="tag-preset" data-days="1">1天</button>
+              <button type="button" class="tag-preset" data-clear="true">清除</button>
+            </div>
+          </div>
+        </div>
+        <div class="anthem-editor-group" data-anthem-group="grand">
+          <div class="anthem-editor-head">
+            <strong id="char-grand-anthem-label">大赞歌（该区所有角色共享）</strong>
+            <small class="anthem-editor-status" id="char-grand-anthem-status">未设置</small>
+          </div>
+          <div class="anthem-editor-controls">
+            <label class="anthem-num-field">
+              <input type="number" id="char-grand-anthem-days" min="0" max="7" step="1" inputmode="numeric" placeholder="0" aria-label="大赞歌剩余天数">
+              <span>天</span>
+            </label>
+            <label class="anthem-num-field">
+              <input type="number" id="char-grand-anthem-hours" min="0" max="23" step="1" inputmode="numeric" placeholder="0" aria-label="大赞歌剩余小时">
+              <span>时</span>
+            </label>
+            <div class="tag-presets anthem-presets" data-anthem-presets="char-grand">
+              <button type="button" class="tag-preset" data-days="7">7天</button>
+              <button type="button" class="tag-preset" data-days="3">3天</button>
+              <button type="button" class="tag-preset" data-days="1">1天</button>
+              <button type="button" class="tag-preset" data-clear="true">清除</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="dialog-field">
         <span>快捷标签</span>
@@ -689,6 +748,40 @@
       <div class="dialog-actions">
         <button class="button button--quiet" type="button" id="close-char-edit">取消</button>
         <button class="button button--primary" type="submit">保存资料</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="zone-anthem-dialog" aria-labelledby="zone-anthem-title">
+    <form id="zone-anthem-form">
+      <div class="dialog-header"><h2 id="zone-anthem-title">设置区服大赞歌</h2></div>
+      <p class="dialog-message" id="zone-anthem-desc">大赞歌由该区服下所有角色共享，剩余时间自动倒计时。</p>
+      <div class="anthem-editor-group">
+        <div class="anthem-editor-head">
+          <strong>剩余时间</strong>
+          <small class="anthem-editor-status" id="zone-anthem-status">未设置</small>
+        </div>
+        <div class="anthem-editor-controls">
+          <label class="anthem-num-field">
+            <input type="number" id="zone-anthem-days" min="0" max="7" step="1" inputmode="numeric" placeholder="0" aria-label="大赞歌剩余天数">
+            <span>天</span>
+          </label>
+          <label class="anthem-num-field">
+            <input type="number" id="zone-anthem-hours" min="0" max="23" step="1" inputmode="numeric" placeholder="0" aria-label="大赞歌剩余小时">
+            <span>时</span>
+          </label>
+          <div class="tag-presets anthem-presets" data-anthem-presets="zone-grand">
+            <button type="button" class="tag-preset" data-days="7">7天</button>
+            <button type="button" class="tag-preset" data-days="3">3天</button>
+            <button type="button" class="tag-preset" data-days="1">1天</button>
+            <button type="button" class="tag-preset" data-clear="true">清除</button>
+          </div>
+        </div>
+      </div>
+      <p class="dialog-message" id="zone-anthem-error" data-state="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button button--quiet" type="button" id="close-zone-anthem">取消</button>
+        <button class="button button--primary" type="submit">保存大赞歌</button>
       </div>
     </form>
   </dialog>

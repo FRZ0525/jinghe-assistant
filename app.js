@@ -51,6 +51,7 @@ let deviceSync = null;
 let state = readState(true);
 const preferences = readPreferences();
 let pendingAction = null;
+let pendingUidCheck = null;
 let toastTimer = null;
 let pendingUndo = null;
 let batchContext = null;
@@ -89,7 +90,7 @@ function readPreferences() {
     const saved = stored?.[server];
     const filters = saved?.filters;
     const tool = saved?.tool === "stamina" ? "stamina" : saved?.tool === "tasks" ? "tasks" : "raids";
-    const sort = ["power", "level", "pending"].includes(saved?.sort) ? saved.sort : "default";
+    const sort = ["power", "resistance", "level", "pending"].includes(saved?.sort) ? saved.sort : "default";
     return [server, {
       tool,
       sort,
@@ -603,10 +604,22 @@ function characterCopyButton(field, value, label) {
   return control;
 }
 
-function characterIdentity(character, includeMeta = true) {
-  const match = /^(.+?)\s*(?:\((\d{6,})\)|（(\d{6,})）)$/.exec(character.name);
-  const name = match ? match[1] : character.name;
-  const uid = match && (match[2] || match[3]);
+function anthemBadge(kind, info) {
+  const isGrand = kind === "grand";
+  const prefix = isGrand ? "大赞歌" : "小赞歌";
+  const stateClass = info.expired
+    ? " character-badge--anthem-expired"
+    : (isGrand ? " character-badge--anthem-grand" : " character-badge--anthem-small")
+      + (info.expiringSoon ? " is-soon" : "");
+  const label = info.expired ? prefix + "已过期" : prefix + " " + info.shortText;
+  const badge = make("span", "character-badge" + stateClass, label);
+  badge.title = prefix + (isGrand ? "（该区所有角色共享）" : "（仅当前角色）")
+    + (info.expired ? " · 已过期" : " · 剩余 " + info.detailText);
+  return badge;
+}
+
+function characterIdentity(character, includeMeta = true, zone = null) {
+  const { name, uid } = Tracker.getCharacterIdentity(character);
   const identity = make("span", "character-identity",
     make("span", "character-avatar", nameBadge(name, "角")),
     characterCopyButton("角色名", name, make("strong", "character-name", name))
@@ -622,12 +635,22 @@ function characterIdentity(character, includeMeta = true) {
     identity.append(details);
   }
   if (!includeMeta) return identity;
-  const hasBadges = Boolean(character.job || character.tags?.length || character.archived);
+  const anthem = Tracker.getCharacterAnthem(zone, character);
+  const hasBadges = Boolean(
+    character.job || character.resistance || anthem.hasAny || character.tags?.length || character.archived
+  );
   if (!hasBadges && !character.note) return identity;
   const block = make("div", "character-identity-block", identity);
   if (hasBadges) {
     const badges = make("div", "character-meta-badges");
     if (character.job) badges.append(make("span", "character-badge character-badge--job", character.job));
+    if (character.resistance) {
+      const res = make("span", "character-badge character-badge--resistance", "抗魔 " + character.resistance);
+      res.title = "角色抗魔值 " + character.resistance;
+      badges.append(res);
+    }
+    if (anthem.grand) badges.append(anthemBadge("grand", anthem.grand));
+    if (anthem.small) badges.append(anthemBadge("small", anthem.small));
     for (const tag of character.tags || []) {
       badges.append(make("span", "character-badge character-badge--tag", tag));
     }
@@ -754,12 +777,12 @@ function renderCharacter(account, zone, character, maxAttempts) {
   const archivedClass = character.archived ? " is-archived" : "";
   if (currentTool() === "stamina") {
     return make("div", "stamina-row " + tone + archivedClass,
-      characterIdentity(character), staminaButton(account, zone, character), actions);
+      characterIdentity(character, true, zone), staminaButton(account, zone, character), actions);
   }
   const quota = Tracker.getCharacterRaidQuota(character);
   if (state.activeServer === "regular" && quota) actions.prepend(characterQuotaButton(account, zone, character, quota));
   return make("div", "character-card " + tone + archivedClass,
-    make("div", "character-header", characterIdentity(character, true), actions),
+    make("div", "character-header", characterIdentity(character, true, zone), actions),
     make("div", "raid-list", ...character.raids.map((raid) => renderRaid(account, zone, character, raid, maxAttempts)))
   );
 }
@@ -797,7 +820,7 @@ function renderRaidTable(account, zone, characters, maxAttempts) {
   for (const cell of header.cells) cell.scope = "col";
   const body = make("tbody", "");
   for (const character of characters) {
-    const identity = make("th", "table-role", characterIdentity(character));
+    const identity = make("th", "table-role", characterIdentity(character, true, zone));
     identity.scope = "row";
     const quota = Tracker.getCharacterRaidQuota(character);
     if (state.activeServer === "regular" && quota) identity.append(characterQuotaButton(account, zone, character, quota));
@@ -830,20 +853,37 @@ function renderRoleTools() {
 
 byId("close-role-tools").addEventListener("click", () => roleTools.close());
 
+function zoneAnthemButton(account, zone, info) {
+  const label = info.expired ? "大赞歌已过期" : "大赞歌 " + info.shortText;
+  const cls = "button button--quiet zone-anthem-pill"
+    + (info.expired ? " is-expired" : info.expiringSoon ? " is-soon" : "");
+  const btn = button("", cls, { ...entryData(account, zone), action: "edit-zone-anthem" });
+  btn.append(make("span", "", label));
+  btn.title = "该区所有角色共享大赞歌" + (info.expired ? "（已过期）" : " · 剩余 " + info.detailText) + " · 点击修改";
+  btn.setAttribute("aria-label", entryName(account, zone) + " " + label + "，点击修改大赞歌");
+  btn.setAttribute("aria-haspopup", "dialog");
+  return btn;
+}
+
 function renderZone(account, zone, characters, maxAttempts) {
+  const grandAnthem = Tracker.getAnthemState(zone.grandAnthemExpiresAt);
+  const zoneActions = make("div", "zone-actions");
+  if (grandAnthem) zoneActions.append(zoneAnthemButton(account, zone, grandAnthem));
+  zoneActions.append(
+    entryMenu(account, zone, null,
+      entryButton("＋ 添加角色", "add-character", account, zone),
+      entryButton("设置大赞歌", "edit-zone-anthem", account, zone),
+      entryButton("改名", "rename-zone", account, zone),
+      entryButton("删除", "delete-zone", account, zone)
+    )
+  );
   const header = make("div", "zone-header",
     make("div", "zone-heading",
       make("span", "entry-kind entry-kind--zone", "区服"),
       make("strong", "zone-name", zone.name),
       make("small", "", zone.characters.length + " 个角色")
     ),
-    make("div", "zone-actions",
-      entryMenu(account, zone, null,
-        entryButton("＋ 添加角色", "add-character", account, zone),
-        entryButton("改名", "rename-zone", account, zone),
-        entryButton("删除", "delete-zone", account, zone)
-      )
-    )
+    zoneActions
   );
   const list = tableView() && characters.length
     ? renderRaidTable(account, zone, characters, maxAttempts)
@@ -979,6 +1019,7 @@ function sortCharacters(account, characters, sortMode, tool) {
     const rightArch = Tracker.isCharacterArchived(right) ? 1 : 0;
     if (leftArch !== rightArch) return leftArch - rightArch;
     if (sortMode === "power") return powerScore(right.power) - powerScore(left.power);
+    if (sortMode === "resistance") return (right.resistance || 0) - (left.resistance || 0);
     if (sortMode === "level") return (right.level || 0) - (left.level || 0);
     if (sortMode === "pending") return characterPendingCount(account, right, tool) - characterPendingCount(account, left, tool);
     return 0;
@@ -1144,12 +1185,22 @@ function renderAccounts() {
   searchClear.hidden = searchInput.hidden || !searchInput.value;
   searchClear.disabled = searchClear.hidden;
   const matches = (name) => searchKey(name).includes(term);
-  const matchesCharacter = (character) => (
-    matches(character.name) ||
-    (character.job && matches(character.job)) ||
-    (character.note && matches(character.note)) ||
-    (character.tags && character.tags.some(matches))
-  );
+  const matchesCharacter = (character, zone) => {
+    const anthem = Tracker.getCharacterAnthem(zone, character);
+    const { name: cleanName, uid } = Tracker.getCharacterIdentity(character);
+    return (
+      matches(character.name) ||
+      (cleanName !== character.name && matches(cleanName)) ||
+      (uid && (matches(uid) || matches("uid" + uid) || matches("uid " + uid))) ||
+      (character.job && matches(character.job)) ||
+      (character.resistance && (matches(String(character.resistance)) || matches("抗魔" + character.resistance))) ||
+      (anthem.grand?.active && matches("大赞歌")) ||
+      (anthem.small?.active && matches("小赞歌")) ||
+      (anthem.hasAny && matches("赞歌")) ||
+      (character.note && matches(character.note)) ||
+      (character.tags && character.tags.some(matches))
+    );
+  };
   const cards = [];
   let matchingCharacters = 0;
   for (const account of scope ? [scope] : server.accounts) {
@@ -1159,7 +1210,7 @@ function renderAccounts() {
       const filtered = zone.characters.flatMap((character) => {
         const archived = Tracker.isCharacterArchived(character);
         if (archived && !prefs.showArchived && !term) return [];
-        const roleMatches = zoneMatches || matchesCharacter(character);
+        const roleMatches = zoneMatches || matchesCharacter(character, zone);
         if (stamina) {
           return roleMatches && (filter !== "stamina" || (!archived && !character.staminaDone)) ? [character] : [];
         }
@@ -1279,6 +1330,7 @@ function render() {
 
 function openAction(title, message, options, confirm) {
   pendingAction = confirm;
+  pendingUidCheck = options.uidValidate || null;
   byId("action-title").textContent = title;
   const description = byId("action-message");
   description.hidden = !message;
@@ -1291,6 +1343,15 @@ function openAction(title, message, options, confirm) {
   input.required = !nameField.hidden;
   input.maxLength = options.maxLength || 40;
   input.value = options.value || "";
+  const uidField = byId("uid-field");
+  const uidInput = byId("uid-input");
+  if (uidField && uidInput) {
+    uidField.hidden = !options.uidLabel;
+    byId("uid-label").textContent = options.uidLabel || "UID（可选）";
+    uidInput.disabled = uidField.hidden;
+    uidInput.value = options.uidValue || "";
+    uidInput.setCustomValidity("");
+  }
   const choices = byId("choice-field");
   const select = byId("action-choice");
   choices.hidden = !options.choices;
@@ -1315,7 +1376,14 @@ function openName(title, label, value, confirm) {
 }
 
 byId("name-input").addEventListener("input", (event) => event.target.setCustomValidity(""));
+byId("uid-input")?.addEventListener("input", (event) => event.target.setCustomValidity(""));
 byId("cancel-action").addEventListener("click", () => actionDialog.close());
+actionDialog.addEventListener("close", () => {
+  if (!actionDialog.open) {
+    pendingAction = null;
+    pendingUidCheck = null;
+  }
+});
 byId("action-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const input = byId("name-input");
@@ -1326,10 +1394,27 @@ byId("action-form").addEventListener("submit", (event) => {
     input.reportValidity();
     return;
   }
+  const uidInput = byId("uid-input");
+  let uidValue = "";
+  if (uidInput && !uidInput.disabled) {
+    const rawUid = uidInput.value.trim();
+    if (rawUid) {
+      const normalized = Tracker.normalizeCharacterUid(rawUid);
+      const customError = pendingUidCheck ? pendingUidCheck(name, rawUid) : "";
+      if (customError || !normalized) {
+        uidInput.focus();
+        uidInput.setCustomValidity(customError || "UID 仅支持数字、字母、下划线或连字符，最多 24 位");
+        uidInput.reportValidity();
+        return;
+      }
+      uidValue = normalized;
+    }
+  }
   const confirm = pendingAction;
   actionDialog.close();
   pendingAction = null;
-  if (confirm) confirm(name, byId("action-choice").value);
+  pendingUidCheck = null;
+  if (confirm) confirm(name, byId("action-choice").value, uidValue);
 });
 
 function records(ref) {
@@ -2030,13 +2115,22 @@ function addCharacter(ref) {
     showToast(maximum);
     return;
   }
-  openAction("添加角色", "可一次添加多个角色，用逗号或顿号分隔。", {
-    nameLabel: "角色名称", value: "", confirmLabel: "保存", maxLength: 400,
-  }, (raw) => {
+  const splitNames = (value) => value.split(/[,，、\n]+/).map((item) => item.trim()).filter(Boolean);
+  openAction("添加角色", "可一次添加多个角色，用逗号或顿号分隔；单个角色可同时填写 UID。", {
+    nameLabel: "角色名称",
+    value: "",
+    uidLabel: "UID（可选）",
+    uidValue: "",
+    uidValidate: (rawName, rawUid) => (rawUid && splitNames(rawName).length > 1
+      ? "一次添加多个角色时请将 UID 留空，可在各自资料中补充"
+      : ""),
+    confirmLabel: "保存",
+    maxLength: 400,
+  }, (raw, _choice, uid) => {
     resetAtBoundary();
     const { server, zone } = records(ref);
     if (!zone) return;
-    const names = raw.split(/[,，、\n]+/).map((item) => item.trim()).filter(Boolean);
+    const names = splitNames(raw);
     if (!names.length) return;
     if (names.some((item) => item.length > 40)) {
       showToast("单个角色名称最多 40 个字符");
@@ -2050,7 +2144,9 @@ function addCharacter(ref) {
     editRecord(() => {
       const current = records(ref);
       for (const name of names) {
-        current.zone.characters.push(Tracker.createCharacter(name, current.server.activeRaids, current.server.maxAttempts));
+        const character = Tracker.createCharacter(name, current.server.activeRaids, current.server.maxAttempts);
+        if (uid && names.length === 1) character.uid = uid;
+        current.zone.characters.push(character);
       }
     }, names.length > 1 ? "已添加 " + names.length + " 个角色" : "角色已添加");
   });
@@ -2259,6 +2355,9 @@ function handleRecordClick(event) {
       break;
     case "edit-character":
       window.JingheFeatures?.openCharacterEdit(ref);
+      break;
+    case "edit-zone-anthem":
+      window.JingheFeatures?.openZoneAnthemEdit(ref);
       break;
     case "move-character-up":
     case "move-character-down":
@@ -2661,8 +2760,19 @@ window.addEventListener("storage", (event) => {
   render();
   deviceSync?.localChanged();
 });
+function hasAnyAnthem(server) {
+  return server.accounts.some((account) => account.zones.some((zone) => (
+    Boolean(zone.grandAnthemExpiresAt) || zone.characters.some((character) => Boolean(character.smallAnthemExpiresAt))
+  )));
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) updateDay();
+  if (!document.hidden) {
+    if (!resetAtBoundary() && hasAnyAnthem(currentServer()) && !document.querySelector("dialog[open]")) {
+      renderAccounts();
+    }
+    updateDay();
+  }
 });
 window.addEventListener("focus", updateDay);
 setInterval(updateDay, 30000);
@@ -2692,7 +2802,7 @@ deviceSync = window.JingheSync.mount({
 
 byId("role-sort")?.addEventListener("change", (event) => {
   const next = event.target.value;
-  if (!["default", "power", "level", "pending"].includes(next)) return;
+  if (!["default", "power", "resistance", "level", "pending"].includes(next)) return;
   preferences[state.activeServer].sort = next;
   savePreferences();
   renderAccounts();
