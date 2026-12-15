@@ -443,7 +443,262 @@ test("upgrading a stripped legacy cache preserves profiles, offline edits and su
   }
 });
 
-test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
+function jinquanValues(role) {
+  return Tracker.JINQUAN_FIELDS.map(({ key }) => role[key]);
+}
+
+function jinquanSeed() {
+  const state = Tracker.createAppState();
+  const server = state.servers.regular;
+  server.activeRaids = ["金权蚀局", "铸骨迷巢"];
+  const account = Tracker.createAccount("账号", "regular");
+  server.accounts.push(account);
+  for (const name of ["一号", "二号"]) {
+    account.zones[0].characters.push(Tracker.createCharacter(name, server.activeRaids, 3));
+  }
+  return state;
+}
+
+function jinquanArgs(state, index = 0) {
+  const server = state.servers.regular;
+  const account = server.accounts[0];
+  const role = account.zones[0].characters[index];
+  return [server, account, role, role.raids.find(({ name }) => name === "金权蚀局")];
+}
+
+test("金权通关只增加确认的难度，超过上限、其他副本或额度不足时不能误扣", () => {
+  const state = jinquanSeed();
+  const args = jinquanArgs(state);
+  const [server, account, role, raid] = args;
+  role.jinquanStory1Negative = 9;
+  const plain = Tracker.recordRaidClear(...args);
+  assert.ok(plain);
+  assert.deepEqual(jinquanValues(role), [9, undefined]);
+  const story = Tracker.recordRaidClear(...args, "jinquanStory1Negative");
+  assert.ok(story);
+  assert.deepEqual(Tracker.jinquanStatuses(role), ["故事消极"]);
+  const saved = structuredClone(state);
+  for (const invalid of ["jinquanStory1Negative", "resistance"]) {
+    assert.equal(Tracker.recordRaidClear(...args, invalid), null);
+  }
+  assert.equal(Tracker.recordRaidClear(server, account, role, role.raids[1], "jinquanElite1Negative"), null);
+  assert.deepEqual(state, saved);
+  const elite = Tracker.recordRaidClear(...args, "jinquanElite1Negative");
+  assert.ok(elite);
+  assert.equal(Tracker.recordRaidClear(...args, "jinquanElite1Negative"), null);
+  assert.deepEqual(jinquanValues(role), [10, 1]);
+  assert.deepEqual(jinquanValues(jinquanArgs(state, 1)[2]), [undefined, undefined]);
+  assert.equal(raid.remaining, 0);
+  assert.equal(Tracker.getAccountRaidQuota(account).remaining, 177);
+  const restored = jinquanArgs(Tracker.parseBackupText(JSON.stringify(Tracker.formatBackup(state))).app);
+  for (const id of [plain, story, elite]) assert.equal(Tracker.undoRaidClear(...restored, id), true);
+  assert.equal(Tracker.undoRaidClear(...restored, elite), false);
+  assert.deepEqual(jinquanValues(restored[2]), [9, undefined]);
+  assert.equal(restored[3].remaining, 3);
+  assert.equal(Tracker.getAccountRaidQuota(restored[1]).remaining, 180);
+});
+
+test("金权可乱序撤销同一难度的记录，保留未录入和零次的区别", () => {
+  for (const initial of [undefined, 0, 7]) {
+    const args = jinquanArgs(jinquanSeed());
+    const role = args[2];
+    Tracker.setJinquanCount(role, "jinquanElite1Negative", initial);
+    const ids = [0, 1, 2].map(() => Tracker.recordRaidClear(...args, "jinquanElite1Negative"));
+    for (const [step, i] of [1, 0, 2].entries()) {
+      assert.ok(Tracker.undoRaidClear(...args, ids[i]));
+      assert.equal(role.jinquanElite1Negative, step === 2 ? initial : (initial ?? 0) + 2 - step);
+    }
+    assert.equal(Object.hasOwn(role, "jinquanElite1Negative"), initial !== undefined);
+  }
+});
+
+test("金权手动更正只解除该难度此前的联动，刷新后撤销也不会破坏更正", () => {
+  for (const corrected of [undefined, 0, 1, 7]) {
+    const state = jinquanSeed();
+    const args = jinquanArgs(state);
+    const role = args[2];
+    const old = Tracker.recordRaidClear(...args, "jinquanStory1Negative");
+    const elite = Tracker.recordRaidClear(...args, "jinquanElite1Negative");
+    Tracker.setJinquanCount(role, "jinquanStory1Negative", 3);
+    Tracker.setJinquanCount(role, "jinquanStory1Negative", corrected);
+    const latest = Tracker.recordRaidClear(...args, "jinquanStory1Negative");
+    const restored = jinquanArgs(Tracker.normalizeAppState(state));
+    assert.ok(Tracker.undoRaidClear(...restored, old));
+    assert.deepEqual(jinquanValues(restored[2]), [(corrected ?? 0) + 1, 1]);
+    assert.ok(Tracker.undoRaidClear(...restored, latest));
+    assert.ok(Tracker.undoRaidClear(...restored, elite));
+    assert.deepEqual(jinquanValues(restored[2]), [corrected, undefined]);
+  }
+});
+
+test("金权同步冲突只保留所选通关对应的消极，独立的手动录入照常合并", () => {
+  const base = jinquanSeed();
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+  const left = Tracker.recordRaidClear(...jinquanArgs(local), "jinquanStory1Negative");
+  const right = Tracker.recordRaidClear(...jinquanArgs(remote), "jinquanElite1Negative");
+  jinquanArgs(remote, 1)[2].jinquanStory1Negative = 6;
+  for (const side of ["local", "remote"]) {
+    const { data, conflicts } = SyncMerge.merge(base, local, remote, side);
+    assert.match(conflicts[0].items[0].local.context, /故事 1 消极 \+1/);
+    assert.match(conflicts[0].items[0].remote.context, /精英 1 消极 \+1/);
+    const args = jinquanArgs(data);
+    assert.deepEqual(jinquanValues(args[2]), side === "local" ? [1, undefined] : [undefined, 1]);
+    assert.equal(jinquanArgs(data, 1)[2].jinquanStory1Negative, 6);
+    assert.ok(Tracker.undoRaidClear(...args, side === "local" ? left : right));
+    assert.deepEqual(jinquanValues(args[2]), [undefined, undefined]);
+  }
+});
+
+test("两名角色并发消耗最后一次账号额度时，被拒绝的通关不会留下消极次数", () => {
+  const base = jinquanSeed();
+  Tracker.setAccountRaidQuota(jinquanArgs(base)[1], null, { remaining: 1, maxAttempts: 180 });
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+  Tracker.recordRaidClear(...jinquanArgs(local, 0), "jinquanStory1Negative");
+  Tracker.recordRaidClear(...jinquanArgs(remote, 1), "jinquanElite1Negative");
+  for (const side of ["local", "remote"]) {
+    const { data, conflicts } = SyncMerge.merge(base, local, remote, side);
+    assert.ok(conflicts.some(({ kind }) => kind === "raid-quota"));
+    const kept = jinquanArgs(data, side === "local" ? 0 : 1);
+    const rejected = jinquanArgs(data, side === "local" ? 1 : 0);
+    assert.equal(kept[3].remaining, 2);
+    assert.deepEqual(jinquanValues(kept[2]), side === "local" ? [1, undefined] : [undefined, 1]);
+    assert.equal(rejected[3].remaining, 3);
+    assert.deepEqual(jinquanValues(rejected[2]), [undefined, undefined]);
+  }
+});
+
+test("选择另一设备上的手动更正后，撤销同时发生的金权通关不会冲掉更正", () => {
+  const base = jinquanSeed();
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+  const id = Tracker.recordRaidClear(...jinquanArgs(local), "jinquanStory1Negative");
+  Tracker.setJinquanCount(jinquanArgs(remote)[2], "jinquanStory1Negative", 8);
+  const { data, conflicts } = SyncMerge.merge(base, local, remote, "remote");
+  assert.ok(conflicts.length);
+  const args = jinquanArgs(data);
+  assert.equal(Tracker.getRaidClears(args[3])[0].jinquan.before, undefined);
+  assert.equal(Tracker.getRaidClears(jinquanArgs(local)[3])[0].jinquan.before, null);
+  assert.ok(Tracker.undoRaidClear(...args, id));
+  assert.equal(args[2].jinquanStory1Negative, 8);
+});
+
+test("逐项解决冲突时对消极字段单独选边不会被通关选边覆盖", () => {
+  const base = jinquanSeed();
+  const baseArgs = jinquanArgs(base);
+  Tracker.setJinquanCount(baseArgs[2], "jinquanStory1Negative", 2);
+  const c0 = Tracker.recordRaidClear(...baseArgs, "jinquanStory1Negative");
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+  const localArgs = jinquanArgs(local);
+  assert.ok(Tracker.undoRaidClear(...localArgs, c0));
+  Tracker.setJinquanCount(localArgs[2], "jinquanStory1Negative", 8);
+  const c1 = Tracker.recordRaidClear(...jinquanArgs(remote), "jinquanStory1Negative");
+  const initial = SyncMerge.merge(base, local, remote);
+  const quotaConflict = initial.conflicts.find(({ kind }) => kind === "raid-quota");
+  const fieldConflict = initial.conflicts.find(({ id }) => id.includes("jinquanStory1Negative"));
+  assert.ok(quotaConflict && fieldConflict);
+  const { data } = SyncMerge.merge(base, local, remote, {
+    [quotaConflict.id]: "remote",
+    [fieldConflict.id]: "local",
+  });
+  const merged = jinquanArgs(data);
+  assert.equal(merged[2].jinquanStory1Negative, 8);
+  assert.deepEqual(Tracker.getRaidClears(merged[3]).map(({ id }) => id), [c0, c1]);
+  assert.ok(Tracker.undoRaidClear(...merged, c1));
+  assert.equal(merged[2].jinquanStory1Negative, 8);
+});
+
+test("金权按单个角色和难度满 10 次转为标记，更正不影响另一角色或难度", () => {
+  const t = Tracker;
+  const a = { jinquanStory1Negative: 9, jinquanElite1Negative: 1 };
+  const b = { jinquanStory1Negative: 2, jinquanElite1Negative: 9 };
+  assert.deepEqual(t.jinquanStatuses(a), []);
+  assert.deepEqual(t.jinquanStatuses(b), []);
+  a.jinquanStory1Negative = t.normalizeJinquanCount("１０");
+  assert.equal(a.jinquanStory1Negative, 10);
+  assert.deepEqual(t.jinquanStatuses(a), ["故事消极"]);
+  a.jinquanElite1Negative = t.normalizeJinquanCount(11);
+  assert.equal(a.jinquanElite1Negative, 10);
+  assert.deepEqual(t.jinquanStatuses(a), ["故事消极", "精英消极"]);
+  assert.deepEqual(jinquanValues(b), [2, 9]);
+  a.jinquanStory1Negative = 9;
+  assert.deepEqual(t.jinquanStatuses(a), ["精英消极"]);
+  assert.deepEqual(jinquanValues(a), [9, 10]);
+  delete a.jinquanElite1Negative;
+  assert.deepEqual(t.jinquanStatuses(a), []);
+});
+
+test("金权消极次数按角色和难度独立累计，跨周期、停用副本及备份往返均保留", () => {
+  const t = Tracker;
+  for (const raw of [undefined, null, "", "  ", -1, "1.5", "1e2", "2,1", Number.MAX_SAFE_INTEGER]) {
+    assert.equal(t.normalizeJinquanCount(raw), undefined);
+  }
+  assert.equal(t.normalizeJinquanCount("０"), 0);
+  assert.equal(t.normalizeJinquanCount("1,023"), 10);
+  const state = t.createAppState();
+  state.dailyDate = "2026-12-15";
+  const server = state.servers.regular;
+  server.activeRaids = ["金权蚀局", "铸骨迷巢"];
+  const account = t.createAccount("账号甲", "regular");
+  account.zones.push(t.createZone("二区"));
+  const other = t.createAccount("账号乙", "regular");
+  server.accounts.push(account, other);
+  for (const zone of [...account.zones, ...other.zones]) {
+    zone.characters.push(t.createCharacter("同名角色", server.activeRaids, server.maxAttempts));
+  }
+  const roles = (a) => a.zones.flatMap((z) => z.characters);
+  const [first, second] = roles(account);
+  assert.deepEqual(jinquanValues(first), [undefined, undefined]);
+  const before = t.summarize(server);
+  first.jinquanStory1Negative = 0;
+  first.jinquanElite1Negative = 8;
+  second.jinquanStory1Negative = 23;
+  assert.deepEqual(t.summarize(server), before);
+  assert.deepEqual(jinquanValues(roles(other)[0]), [undefined, undefined]);
+  second.archived = true;
+  const next = t.ensureDailyReset(state, new Date("2026-12-21T06:01:00+08:00")).state;
+  for (const raidName of ["金权蚀局", ""]) {
+    next.servers.regular = t.resetRaidCycle(next.servers.regular, { raidName });
+  }
+  for (const enabled of [false, true]) {
+    next.servers.regular = t.toggleActiveRaid(next.servers.regular, "金权蚀局").server;
+    assert.equal(next.servers.regular.activeRaids.includes("金权蚀局"), enabled);
+    assert.deepEqual(roles(next.servers.regular.accounts[0]).map(jinquanValues), [[0, 8], [10, undefined]]);
+  }
+  const saved = t.parseBackupText(JSON.stringify(t.formatBackup(next))).app;
+  const restored = roles(saved.servers.regular.accounts[0]);
+  assert.equal(restored[0].jinquanStory1Negative, 0);
+  assert.equal(restored[1].jinquanElite1Negative, undefined);
+  assert.equal(restored[1].jinquanStory1Negative, 10);
+  assert.deepEqual(t.jinquanStatuses(restored[1]), ["故事消极"]);
+  assert.deepEqual(restored.map(jinquanValues), [[0, 8], [10, undefined]]);
+});
+
+test("金权两列独立同步，同一难度的不同读数提示冲突，旧页面不能擦除零次", () => {
+  const state = Tracker.createAppState();
+  const account = Tracker.createAccount("主号", "regular");
+  const character = Tracker.createCharacter("角色", state.servers.regular.activeRaids, 3);
+  account.zones[0].characters.push(character);
+  state.servers.regular.accounts.push(account);
+  const get = (doc) => doc.servers.regular.accounts[0].zones[0].characters[0];
+  character.uid = "00123";
+  const local = structuredClone(state);
+  const remote = structuredClone(state);
+  get(local).jinquanStory1Negative = 0;
+  get(remote).jinquanElite1Negative = 6;
+  const { data, conflicts } = SyncMerge.merge(state, local, remote);
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(jinquanValues(get(data)), [0, 6]);
+  get(remote).jinquanStory1Negative = 2;
+  assert.match(SyncMerge.merge(state, local, remote).conflicts[0].path, /金权消极.*故事 1/);
+  delete character.uid;
+  assert.deepEqual(Tracker.profileOmissions(data, state, 3).map(([, key]) => key),
+    ["jinquanStory1Negative", "jinquanElite1Negative"]);
+});
+
+test("sw.js v15 precaches versioned icon, scopes cleanup to app cache prefix, and waits for cache writes", async () => {
   const swSource = readFileSync(join(__dirname, "../sw.js"), "utf8");
   const iconHash = createHash("sha256").update(readFileSync(join(__dirname, "../assets/app-icon.png"))).digest("hex").slice(0, 12);
   const listeners = new Map();
@@ -453,7 +708,7 @@ test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, an
       ["https://jinghe.test/styles.css?v=test12345678", "OTHER_APP_CSS"],
       ["/foo", "keep"],
     ])],
-    ["jinghe-assistant-shell-v13", new Map([["/", "old"]])],
+    ["jinghe-assistant-shell-v14", new Map([["/", "old"]])],
   ]);
   const waitPromises = [];
   const self = {
@@ -467,7 +722,7 @@ test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, an
       if (!cacheStore.has(name)) cacheStore.set(name, new Map());
       const bucket = cacheStore.get(name);
       return {
-        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v14" && u === "/" ? "JINGHE_V14_HTML" : "precached"); },
+        async addAll(urls) { for (const u of urls) bucket.set(u, name === "jinghe-assistant-shell-v15" && u === "/" ? "JINGHE_V15_HTML" : "precached"); },
         async put(req, res) { bucket.set(typeof req === "string" ? req : req.url, res); },
         async match(req) { return bucket.get(typeof req === "string" ? req : req.url); },
       };
@@ -497,16 +752,16 @@ test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, an
     listeners.get("install")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  const v14Bucket = cacheStore.get("jinghe-assistant-shell-v14");
-  assert.ok(v14Bucket, "Expected jinghe-assistant-shell-v14 cache to be created");
-  assert.equal(v14Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
+  const v15Bucket = cacheStore.get("jinghe-assistant-shell-v15");
+  assert.ok(v15Bucket, "Expected jinghe-assistant-shell-v15 cache to be created");
+  assert.equal(v15Bucket.get(`/assets/app-icon.png?v=${iconHash}`), "precached");
 
   await new Promise((resolve) => {
     const ev = { waitUntil(p) { waitPromises.push(p); resolve(p); } };
     listeners.get("activate")(ev);
   });
   await Promise.all(waitPromises.splice(0));
-  assert.equal(cacheStore.has("jinghe-assistant-shell-v13"), false, "Old app shell cache should be deleted");
+  assert.equal(cacheStore.has("jinghe-assistant-shell-v14"), false, "Old app shell cache should be deleted");
   assert.equal(cacheStore.has("other-app-v1"), true, "Unrelated same-origin caches must be preserved");
 
   let responded;
@@ -522,7 +777,7 @@ test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, an
   assert.ok(waitPromises.length >= 1, "Cache put should be registered via event.waitUntil");
   await Promise.all(waitPromises.splice(0));
   assert.equal(fetchCalls.length, 1, "Same-URL asset in other-app-v1 must not short-circuit jinghe cache");
-  assert.ok(v14Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
+  assert.ok(v15Bucket.has("https://jinghe.test/styles.css?v=test12345678"));
 
   failNetwork = true;
   let offlineNav;
@@ -534,7 +789,7 @@ test("sw.js v14 precaches versioned icon, scopes cleanup to app cache prefix, an
     };
     listeners.get("fetch")(ev);
   });
-  assert.equal(await offlineNav, "JINGHE_V14_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
+  assert.equal(await offlineNav, "JINGHE_V15_HTML", "Offline navigate must match jinghe cache, not other-app-v1");
 });
 
 test("features.js handles daily trend empty/zero states, market presets, and trend chart edge cases", async () => {

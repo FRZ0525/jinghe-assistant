@@ -453,6 +453,146 @@
     charDialog.close();
   });
 
+  // 金权蚀局用角色的长期累计读数，独立于当日通关和账号奖励额度。
+  function openJinquan(ref) {
+    const api = app();
+    const { account } = api.records(ref);
+    if (!account) return;
+    const dialog = byId("jinquan-dialog");
+    const form = byId("jinquan-form");
+    const table = form.querySelector("table");
+    const search = byId("jinquan-search");
+    const error = byId("jinquan-error");
+    const normalize = (text) => text.normalize("NFKC").trim().toLocaleLowerCase();
+    const rows = [];
+    const groups = [];
+    let selected;
+    byId("jinquan-account").textContent = account.name + " · 金权蚀局";
+    search.value = "";
+    error.hidden = true;
+    for (const body of Array.from(table.tBodies)) body.remove();
+    for (const zone of account.zones) {
+      if (!zone.characters.length) continue;
+      const title = make("th", "", zone.name);
+      title.colSpan = 3;
+      title.scope = "rowgroup";
+      const body = make("tbody", "", make("tr", "jinquan-zone", title));
+      groups.push(body);
+      for (const character of zone.characters) {
+        const identity = Tracker.getCharacterIdentity(character);
+        const name = make("th", "", identity.name);
+        name.scope = "row";
+        if (identity.uid) name.append(make("small", "", "UID " + identity.uid));
+        if (character.archived) name.append(make("small", "", "已归档"));
+        const row = make("tr", "jinquan-role", name);
+        const fields = Tracker.JINQUAN_FIELDS.map(({ key, label, status }) => {
+          const input = make("input", "");
+          input.type = "text";
+          input.inputMode = "numeric";
+          input.autocomplete = "off";
+          input.placeholder = "—";
+          input.value = character[key] ?? "";
+          const who = zone.name + " " + identity.name + " ";
+          input.setAttribute("aria-label", who + label + " 消极次数");
+          const badge = make("button", "jinquan-status", status);
+          badge.type = "button";
+          badge.title = "点击修改次数";
+          badge.setAttribute("aria-label", who + status + "，修改次数");
+          function showStatus() {
+            const full = Tracker.normalizeJinquanCount(input.value) === Tracker.JINQUAN_LIMIT;
+            if (full) input.value = String(Tracker.JINQUAN_LIMIT);
+            badge.hidden = !full;
+            input.hidden = full;
+          }
+          badge.onclick = () => {
+            badge.hidden = true;
+            input.hidden = false;
+            input.focus();
+            input.select();
+          };
+          input.onblur = showStatus;
+          showStatus();
+          row.append(make("td", "", input, badge));
+          return { key, input, initial: character[key] };
+        });
+        const target = { server: ref.server, account: account.id, zone: zone.id, character: character.id };
+        rows.push({ row, target, fields, text: normalize([zone.name, identity.name, identity.uid].join(" ")) });
+        if (zone.id === ref.zone && character.id === ref.character) selected = row;
+        body.append(row);
+      }
+      table.append(body);
+    }
+
+    function preview() {
+      const term = normalize(search.value);
+      let visible = 0;
+      let invalid = false;
+      for (const { row, fields, text } of rows) {
+        const hidden = !text.includes(term);
+        if (row.hidden !== hidden) row.hidden = hidden;
+        if (!row.hidden) visible++;
+        for (const field of fields) {
+          const raw = field.input.value.trim();
+          field.value = Tracker.normalizeJinquanCount(raw);
+          field.invalid = raw !== "" && field.value === undefined;
+          if (field.invalid) field.input.setAttribute("aria-invalid", "true");
+          else field.input.removeAttribute("aria-invalid");
+          if (field.invalid) invalid = true;
+        }
+      }
+      for (const body of groups) body.hidden = !body.querySelector(".jinquan-role:not([hidden])");
+      byId("jinquan-empty").hidden = visible > 0;
+      error.hidden = !invalid;
+      if (invalid) error.textContent = "请填写 0 或正整数，检查标红的输入框。";
+      return !invalid;
+    }
+
+    form.oninput = preview;
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      if (!preview()) {
+        search.value = "";
+        preview();
+        table.querySelector('[aria-invalid="true"]').focus();
+        return;
+      }
+      api.resetAtBoundary();
+      const changes = [];
+      for (const { target, fields } of rows) {
+        for (const { key, value, initial, input } of fields) {
+          if (value === initial) continue;
+          const { character } = api.records(target);
+          if (character && character[key] === value) continue;
+          if (!character || character[key] !== initial) {
+            error.textContent = "「" + input.getAttribute("aria-label") + "」已在其他页面更新，请重新打开核对。";
+            error.hidden = false;
+            return;
+          }
+          changes.push({ character, key, value });
+        }
+      }
+      if (changes.length) {
+        api.editRecord(() => {
+          for (const { character, key, value } of changes) Tracker.setJinquanCount(character, key, value);
+        }, "金权消极次数已更新");
+      }
+      dialog.close();
+    };
+    byId("jinquan-cancel").onclick = () => dialog.close();
+    dialog.onclose = () => {
+      if (dialog.open) return;
+      form.oninput = form.onsubmit = dialog.onclose = null;
+      for (const body of groups) body.remove();
+    };
+    preview();
+    dialog.showModal();
+    table.parentElement.scrollTop = 0;
+    if (selected) {
+      selected.classList.add("is-target");
+      selected.scrollIntoView({ block: "center" });
+    }
+  }
+
   function openZoneAnthemEdit(ref) {
     const api = app();
     if (!api || !zoneAnthemDialog) return;
@@ -1100,6 +1240,7 @@
 
   window.JingheFeatures = {
     openCharacterEdit,
+    openJinquan,
     openZoneAnthemEdit,
     openStatsDialog,
     renderTasksPanel,

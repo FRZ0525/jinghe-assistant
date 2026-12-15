@@ -11,17 +11,17 @@
   <link rel="apple-touch-icon" href="./assets/app-icon.png?v=13039d4a5d06">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./assets/fonts/fonts.css?v=242dfb3fb40b">
-  <link rel="stylesheet" href="./styles.css?v=9114aff54e66">
-  <script src="./tracker.js?v=b814855a4172" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=ccc96bab82a3">
+  <script src="./tracker.js?v=afbc5178dc10" defer></script>
   <script src="./roster-ocr.js?v=15f9b2670f87" defer></script>
   <script src="./roster-layout.js?v=8d29df622f48" defer></script>
   <script src="./roster-import.js?v=ad6a5ffff042" defer></script>
-  <script src="./sync-merge.js?v=f631ca94d288" defer></script>
-  <script src="./sync-client.js?v=326507259d30" defer></script>
+  <script src="./sync-merge.js?v=5da36a172c29" defer></script>
+  <script src="./sync-client.js?v=2f5483c4540a" defer></script>
   <script src="./market-client.js?v=98b3512592de" defer></script>
   <script src="./recovery.js?v=71e2038f114a" defer></script>
-  <script src="./app.js?v=fd1a164901a4" defer></script>
-  <script src="./features.js?v=1532a8e275ea" defer></script>
+  <script src="./app.js?v=786e3ae26c11" defer></script>
+  <script src="./features.js?v=b0f051b67a75" defer></script>
 </head>
 <body data-server="regular">
   <div class="app-shell">
@@ -458,6 +458,46 @@
     </form>
   </dialog>
 
+  <dialog class="dialog" id="jinquan-clear-dialog" aria-labelledby="jinquan-clear-title" aria-describedby="jinquan-clear-role">
+    <div class="dialog-header">
+      <h2 id="jinquan-clear-title">记录金权通关</h2>
+      <button type="button" class="button button--quiet" id="jinquan-clear-cancel">取消</button>
+    </div>
+    <p id="jinquan-clear-role"></p>
+    <div id="jinquan-clear-options"></div>
+  </dialog>
+
+  <dialog class="dialog" id="jinquan-dialog" aria-labelledby="jinquan-title" aria-describedby="jinquan-help">
+    <form id="jinquan-form" novalidate>
+      <div class="dialog-header">
+        <div>
+          <h2 id="jinquan-title">金权消极次数</h2>
+          <p id="jinquan-account"></p>
+        </div>
+        <button type="button" class="button button--quiet" id="jinquan-cancel" autofocus>取消</button>
+      </div>
+      <p class="dialog-message" id="jinquan-help">分别填写游戏内的累计次数，不随副本重置。满 10 次后，点消极标记可更正。</p>
+      <input id="jinquan-search" type="search" class="role-search" autocomplete="off" placeholder="查找角色、UID 或区服" aria-label="查找角色、UID 或区服">
+      <div class="jinquan-scroll">
+        <table class="jinquan-table" aria-label="金权蚀局各角色消极次数">
+          <thead>
+            <tr>
+              <th scope="col">角色</th>
+              <th scope="col">故事 1</th>
+              <th scope="col">精英 1</th>
+            </tr>
+          </thead>
+        </table>
+        <p class="dialog-message" id="jinquan-empty" hidden>没有匹配的角色</p>
+      </div>
+      <p class="dialog-message" id="jinquan-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <span class="dialog-message">留空表示未记录</span>
+        <button type="submit" class="button button--primary" id="jinquan-save">保存累计值</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="dialog" id="role-tools" aria-labelledby="role-tools-title">
     <div class="dialog-header">
       <h2 id="role-tools-title"></h2>
@@ -502,6 +542,8 @@
         <button class="button button--secondary" type="button" id="batch-select-all">全选</button>
         <span id="batch-selection" role="status">已选 0 个角色</span>
       </div>
+      <p id="batch-jinquan-help" class="dialog-message" hidden>逐个选择消极难度，默认仅通关。</p>
+      <p id="batch-jinquan-error" class="dialog-message" role="alert" hidden>角色、次数或额度有变化，本次未记录，请重新选择。</p>
       <div class="batch-list" id="batch-options"></div>
       <div class="dialog-actions">
         <button class="button button--secondary" type="button" id="close-batch">取消</button>

@@ -2,7 +2,7 @@
 
 const Tracker = window.Tracker;
 const STORAGE_KEY = "jinghe-assistant-v" + Tracker.SYNC_SCHEMA;
-const PREVIOUS_STORAGE_KEY = "jinghe-assistant-v2";
+const PREVIOUS_STORAGE_KEY = "jinghe-assistant-v3";
 const LEGACY_STORAGE_KEY = "jinghe-assistant-v1";
 const UI_KEY = "jinghe-assistant-ui-v1";
 const FONT_KEY = "jinghe-assistant-font-v1";
@@ -29,6 +29,7 @@ let editingCounts = false;
 const actionDialog = byId("action-dialog");
 const backupDialog = byId("backup-dialog");
 const batchDialog = byId("batch-dialog");
+const jinquanClearDialog = byId("jinquan-clear-dialog");
 const raidCatalogDialog = byId("raid-catalog-dialog");
 const raidQuotaDialog = byId("raid-quota-dialog");
 const raidClearsDialog = byId("raid-clears-dialog");
@@ -68,7 +69,7 @@ function readState(allowLegacy = false) {
     const saved = localStorage.getItem(STORAGE_KEY);
     // Keep old tabs from rewriting this tab’s data through storage events.
     const legacy = saved === null && allowLegacy
-      ? localStorage.getItem(PREVIOUS_STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY)
+      ? localStorage.getItem(PREVIOUS_STORAGE_KEY) ?? localStorage.getItem("jinghe-assistant-v2") ?? localStorage.getItem(LEGACY_STORAGE_KEY)
       : null;
     const records = saved ?? legacy;
     const parsed = records === null ? Tracker.createAppState() : Tracker.normalizeAppState(JSON.parse(records));
@@ -640,8 +641,9 @@ function characterIdentity(character, includeMeta = true, zone = null) {
   }
   if (!includeMeta) return identity;
   const anthem = Tracker.getCharacterAnthem(zone, character);
+  const jinquan = Tracker.jinquanStatuses(character);
   const hasBadges = Boolean(
-    character.job || character.resistance || anthem.hasAny || character.tags?.length || character.archived
+    character.job || character.resistance || anthem.hasAny || jinquan.length || character.tags?.length || character.archived
   );
   if (!hasBadges && !character.note) return identity;
   const block = make("div", "character-identity-block", identity);
@@ -655,6 +657,7 @@ function characterIdentity(character, includeMeta = true, zone = null) {
     }
     if (anthem.grand) badges.append(anthemBadge("grand", anthem.grand));
     if (anthem.small) badges.append(anthemBadge("small", anthem.small));
+    for (const label of jinquan) badges.append(make("span", "character-badge character-badge--jinquan", label));
     for (const tag of character.tags || []) {
       badges.append(make("span", "character-badge character-badge--tag", tag));
     }
@@ -665,12 +668,30 @@ function characterIdentity(character, includeMeta = true, zone = null) {
   return block;
 }
 
+function hasJinquanData(character) {
+  return Tracker.JINQUAN_FIELDS.some(({ key }) => character[key] !== undefined);
+}
+
+function jinquanActive() {
+  return state.activeServer === "regular" || currentServer().activeRaids.some(Tracker.isJinquanRaid);
+}
+
+function jinquanEntry(account, zone, character) {
+  const control = entryButton("金权消极", "edit-jinquan", account, zone, character);
+  control.setAttribute("aria-haspopup", "dialog");
+  control.setAttribute("aria-controls", "jinquan-dialog");
+  return control;
+}
+
 function characterActions(account, zone, character) {
   const charIndex = zone.characters.findIndex((item) => item.id === character.id);
   const totalChars = zone.characters.length;
   const actions = [
     entryButton("编辑资料", "edit-character", account, zone, character),
   ];
+  if (currentTool() === "raids" && (jinquanActive() || hasJinquanData(character))) {
+    actions.push(jinquanEntry(account, zone, character));
+  }
   if (state.activeServer === "regular" && currentTool() === "raids" && !Tracker.getCharacterRaidQuota(character)) {
     actions.push(entryButton("设置角色额度", "edit-character-quota", account, zone, character));
   }
@@ -724,6 +745,7 @@ function renderRaid(account, zone, character, raid, defaultMaximum, adjustOnly =
   if (!adjustOnly) {
     record.append(name, make("small", "raid-record-label", "记 1 次"));
     record.setAttribute("aria-label", label + " 记录通关 1 次");
+    if (needsJinquanChoice(character, raid)) record.setAttribute("aria-haspopup", "dialog");
   }
 
   const input = make("input", "");
@@ -801,7 +823,7 @@ function tableRaidCell(account, zone, character, raid, maxAttempts) {
   });
   record.disabled = !editingCounts && Boolean(reason);
   record.title = editingCounts ? "修改剩余次数和上限" : reason || "记录通关 1 次";
-  if (editingCounts) record.setAttribute("aria-haspopup", "dialog");
+  if (editingCounts || needsJinquanChoice(character, raid)) record.setAttribute("aria-haspopup", "dialog");
   record.setAttribute("aria-label", entryName(account, zone, character) + " " + raid.name
     + " 剩余 " + raid.remaining + " / " + max + "，今日 " + count + " 次，" + record.title);
   if (ignored && !editingCounts) {
@@ -972,6 +994,10 @@ function renderAccount(account, zones, maxAttempts, index, searching, singleScop
       const allDone = characters.every((character) => character.staminaDone);
       more.push(entryButton(allDone ? "取消全部已刷" : "本账号全部已刷", "stamina-all", account));
     }
+  }
+  if (currentTool() === "raids" && !batch.disabled &&
+      (jinquanActive() || account.zones.some((zone) => zone.characters.some(hasJinquanData)))) {
+    more.unshift(jinquanEntry(account));
   }
   more.push(entryButton("删除", "delete-account", account));
   const header = make("div", "account-header", heading,
@@ -1201,6 +1227,7 @@ function renderAccounts() {
       (anthem.grand?.active && matches("大赞歌")) ||
       (anthem.small?.active && matches("小赞歌")) ||
       (anthem.hasAny && matches("赞歌")) ||
+      Tracker.jinquanStatuses(character).some(matches) ||
       (character.note && matches(character.note)) ||
       (character.tags && character.tags.some(matches))
     );
@@ -1821,15 +1848,73 @@ function applyRecordChange(ref, target, after) {
   return { ref, before, after };
 }
 
-function recordProgress(ref, record, sourceControl = null) {
+function needsJinquanChoice(character, raid) {
+  return Tracker.isJinquanRaid(raid?.name) &&
+    Tracker.JINQUAN_FIELDS.some(({ key }) => Tracker.canAddJinquan(character, key));
+}
+
+// A dialog may stay open across a daily reset, a sync or an edit in another tab.
+function jinquanSnapshot(character, raid) {
+  return JSON.stringify([state.dailyDate, raid.remaining, Tracker.getRaidClears(raid).map(({ id }) => id),
+    ...Tracker.JINQUAN_FIELDS.map(({ key }) => character[key])]);
+}
+
+function openJinquanClear(ref, { character, zone, raid }, sourceControl) {
+  const snapshot = jinquanSnapshot(character, raid);
+  const identity = Tracker.getCharacterIdentity(character);
+  byId("jinquan-clear-title").textContent = "记录" + raid.name + "通关";
+  byId("jinquan-clear-role").replaceChildren(make("strong", "", identity.name),
+    make("span", "", [zone.name, identity.uid && "UID " + identity.uid].filter(Boolean).join(" · ")));
+  const options = byId("jinquan-clear-options");
+  function choice(key, label, detail) {
+    const control = button("", "jinquan-choice", { jinquan: key });
+    control.append(make("strong", "", label), make("span", "", detail));
+    control.addEventListener("click", () => {
+      if (!jinquanClearDialog.open) return;
+      jinquanClearDialog.close();
+      resetAtBoundary();
+      const current = records(ref);
+      if (!raidCanRecord(current.account, current.character, current.raid) ||
+          jinquanSnapshot(current.character, current.raid) !== snapshot) {
+        render();
+        showToast("角色或次数已更新，请重新确认");
+        return;
+      }
+      recordProgress(ref, current, sourceControl, key);
+    });
+    return control;
+  }
+  options.replaceChildren(choice("", "仅通关", "消极次数不变"));
+  for (const { key, label, status } of Tracker.JINQUAN_FIELDS) {
+    if (!Tracker.canAddJinquan(character, key)) {
+      options.append(make("div", "jinquan-choice is-full", make("strong", "", status), make("span", "", "已满 " + Tracker.JINQUAN_LIMIT + " 次")));
+      continue;
+    }
+    const previous = character[key];
+    const next = (previous ?? 0) + 1;
+    const detail = (previous === undefined ? "未记录" : previous + " 次") + " → " +
+      (next === Tracker.JINQUAN_LIMIT ? status : next + " 次");
+    options.append(choice(key, label + " +1", detail));
+  }
+  jinquanClearDialog.showModal();
+}
+
+byId("jinquan-clear-cancel").addEventListener("click", () => jinquanClearDialog.close());
+jinquanClearDialog.addEventListener("close", () => {
+  if (!jinquanClearDialog.open) byId("jinquan-clear-options").replaceChildren();
+});
+
+function recordProgress(ref, record, sourceControl = null, jinquanKey = "") {
   const { server, account, character, raid } = record;
   const prefs = preferences[state.activeServer];
   const canPatchInPlace = currentFilter() === "all" && !currentSearch() && prefs.sort !== "pending";
   if (ref.raid) {
     if (!raid) return;
-    const clearId = Tracker.recordRaidClear(server, account, character, raid);
+    const clearId = Tracker.recordRaidClear(server, account, character, raid, jinquanKey);
     if (clearId) {
-      recordCompletion([{ ref, clearId }], "已记录 1 次通关", {
+      const field = Tracker.JINQUAN_FIELDS.find(({ key }) => key === jinquanKey);
+      const message = field ? "已记录通关 · " + field.label + " 消极 +1" : "已记录 1 次通关";
+      recordCompletion([{ ref, clearId }], message, {
         afterSave: canPatchInPlace ? () => {
           const oldCard = Array.from(accountList.querySelectorAll(".account-card"))
             .find((el) => el.dataset.account === account.id);
@@ -1882,13 +1967,16 @@ function renderRaidClearsDialog() {
   byId("raid-clears-summary").textContent = raid
     ? "角色「" + character.name + "」今日记录 " + clears.length + " 笔。"
     : "当前记录已更新。";
-  const entries = clears.map(({ id, recordedAt }, index) => {
+  const entries = clears.map(({ id, recordedAt, jinquan }, index) => {
     const label = "第 " + (index + 1) + " 笔";
     const undo = button("撤销", "button button--secondary", { clearId: id });
     undo.setAttribute("aria-label", "撤销" + label + "通关记录");
     const time = recordedAt === undefined ? "" : clearTime.format(recordedAt);
+    const field = Tracker.JINQUAN_FIELDS.find(({ key }) => key === jinquan?.key);
+    const detail = field ? field.label + " 消极 +1" + (jinquan.before === undefined ? "（已更正）" : "") : "";
+    const note = [time, detail].filter(Boolean).join(" · ");
     return make("li", "raid-clear-record", make("div", "",
-      make("strong", "", label), time ? make("small", "", time) : ""
+      make("strong", "", label), note ? make("small", "", note) : ""
     ), undo);
   });
   list.replaceChildren(...(entries.length ? entries.reverse() : [make("li", "dialog-message", "今日暂无通关记录。")]));
@@ -2316,7 +2404,11 @@ function handleRecordClick(event) {
       break;
     case "stamina":
     case "raid":
-      recordProgress(ref, record, control);
+      if (ref.action === "raid" && needsJinquanChoice(record.character, record.raid)) {
+        openJinquanClear(ref, record, control);
+      } else {
+        recordProgress(ref, record, control);
+      }
       break;
     case "stamina-all":
       toggleAccountStamina(ref, record.account);
@@ -2356,6 +2448,9 @@ function handleRecordClick(event) {
       break;
     case "move-character":
       moveCharacter(ref);
+      break;
+    case "edit-jinquan":
+      window.JingheFeatures?.openJinquan(ref);
       break;
     case "edit-character":
       window.JingheFeatures?.openCharacterEdit(ref);
@@ -2455,6 +2550,31 @@ function selectedBatchRaid() {
   return value.startsWith("raid:") ? value.slice("raid:".length) : null;
 }
 
+const batchJinquan = new WeakMap();
+
+function batchJinquanRow(input, character, raid) {
+  const { name, uid } = Tracker.getCharacterIdentity(character);
+  const info = make("span", "", make("strong", "", name), make("span", "batch-jinquan-balance", "剩 " + raid.remaining + " 次"));
+  const readings = make("small", "batch-jinquan-readings");
+  const choice = make("select", "batch-jinquan-choice");
+  choice.setAttribute("aria-label", name + (uid ? " UID " + uid : "") + " 金权消极");
+  setChoices(choice, [["", "仅通关"]]);
+  for (const { key, label, status } of Tracker.JINQUAN_FIELDS) {
+    const available = Tracker.canAddJinquan(character, key);
+    readings.append(make("span", available ? "" : "is-full", available
+      ? label + " · " + (character[key] === undefined ? "—" : character[key] + "次") : status));
+    const option = make("option", "", available ? label + " +1" : status + "（已满）");
+    option.value = key;
+    option.disabled = !available;
+    choice.append(option);
+  }
+  batchJinquan.set(input, { choice, snapshot: jinquanSnapshot(character, raid), full: !needsJinquanChoice(character, raid) });
+  info.append(readings);
+  const rowLabel = make("label", "batch-option", input, info);
+  if (uid) rowLabel.title = "UID " + uid;
+  return make("div", "batch-jinquan", rowLabel, choice);
+}
+
 function batchInputs() {
   return Array.from(byId("batch-options").querySelectorAll("input[type='checkbox']"));
 }
@@ -2471,6 +2591,12 @@ function batchRaidCapacity() {
 
 function updateBatchSelection() {
   const inputs = batchInputs();
+  for (const input of inputs) {
+    const item = batchJinquan.get(input);
+    if (!item) continue;
+    if (!input.checked) item.choice.value = "";
+    item.choice.disabled = !input.checked || item.full;
+  }
   const count = inputs.filter((input) => input.checked).length;
   const limit = Math.min(inputs.length, batchRaidCapacity());
   const selectAll = byId("batch-select-all");
@@ -2487,6 +2613,9 @@ function renderBatchOptions() {
   const raidName = selectedBatchRaid();
   const { account } = records(batchContext);
   const groups = [];
+  const isJinquan = Tracker.isJinquanRaid(raidName);
+  byId("batch-jinquan-help").hidden = !isJinquan;
+  byId("batch-jinquan-error").hidden = true;
   for (const zone of account?.zones || []) {
     const group = make("fieldset", "batch-group", make("legend", "", zone.name));
     for (const character of zone.characters) {
@@ -2495,8 +2624,12 @@ function renderBatchOptions() {
       const input = make("input", "");
       input.type = "checkbox";
       Object.assign(input.dataset, { zone: zone.id, character: character.id });
-      const text = character.name + (raid ? " · 剩 " + raid.remaining + " 次" : "");
-      group.append(make("label", "batch-option", input, make("span", "", text)));
+      if (isJinquan) {
+        group.append(batchJinquanRow(input, character, raid));
+      } else {
+        const text = character.name + (raid ? " · 剩 " + raid.remaining + " 次" : "");
+        group.append(make("label", "batch-option", input, make("span", "", text)));
+      }
     }
     if (group.children.length > 1) groups.push(group);
   }
@@ -2532,16 +2665,28 @@ byId("batch-form").addEventListener("submit", (event) => {
   resetAtBoundary();
   const raidName = selectedBatchRaid();
   const selected = batchInputs().filter((input) => input.checked);
-  if (selected.length > batchRaidCapacity()) {
+  const entries = selected.map((input) => {
+    const ref = { ...batchContext, ...input.dataset, raid: raidName };
+    return { ref, target: records(ref), item: batchJinquan.get(input) };
+  });
+  const overLimit = selected.length > batchRaidCapacity();
+  if (Tracker.isJinquanRaid(raidName) && (overLimit || entries.some(({ target, item }) =>
+    !item || !raidCanRecord(target.account, target.character, target.raid) ||
+    item.snapshot !== jinquanSnapshot(target.character, target.raid) ||
+    (item.choice.value && !Tracker.canAddJinquan(target.character, item.choice.value))
+  ))) {
+    renderBatchOptions();
+    byId("batch-jinquan-error").hidden = false;
+    return;
+  }
+  if (overLimit) {
     updateBatchSelection();
     return;
   }
   const changes = [];
-  for (const input of selected) {
-    const ref = { ...batchContext, ...input.dataset, raid: raidName };
-    const target = records(ref);
+  for (const { ref, target, item } of entries) {
     if (raidName && target.raid) {
-      const clearId = Tracker.recordRaidClear(target.server, target.account, target.character, target.raid);
+      const clearId = Tracker.recordRaidClear(target.server, target.account, target.character, target.raid, item?.choice.value);
       if (clearId) changes.push({ ref, clearId });
     } else if (!raidName && target.character && !target.character.staminaDone) {
       changes.push(applyRecordChange(ref, target.character, { staminaDone: true }));

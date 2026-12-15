@@ -2365,6 +2365,7 @@ a { color: var(--accent-deep); }
   background: var(--teal-soft);
   color: var(--teal);
 }
+.character-badge--jinquan,
 .character-badge--archived {
   border-color: var(--danger-edge);
   background: var(--danger-soft);
@@ -3489,7 +3490,7 @@ body[data-tool="tasks"] .accounts-region > .section-heading {
 .account-card .menu-trigger { min-height: 36px; min-width: 36px; border-color: transparent; }
 .account-name { font-size: 15px; }
 .zone-heading .entry-kind { display: none; }
-.compact-profiles :is(.character-details, .character-note, .character-badge:not(.character-badge--archived)) { display: none; }
+.compact-profiles :is(.character-details, .character-note, .character-badge:not(.character-badge--archived, .character-badge--jinquan)) { display: none; }
 .compact-profiles .character-identity:has(> .character-details) > .character-avatar { grid-row: 1; }
 .compact-profiles .character-identity-block { gap: 0; }
 
@@ -3921,4 +3922,159 @@ body[data-tool="tasks"] .accounts-region > .section-heading {
   }
   :root:not([data-theme="light"]):not([data-theme="dark"]) .anthem-editor-status[data-state="soon"] { color: #ffab80; }
   :root:not([data-theme="light"]):not([data-theme="dark"]) .anthem-num-field input { background: var(--surface-raised); }
+}
+
+/* 金权通关选择与逐角色录入 */
+#jinquan-clear-dialog { width: min(410px, calc(100% - 24px)); }
+#jinquan-clear-dialog .dialog-header { align-items: center; margin-bottom: 4px; }
+#jinquan-clear-role { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 10px; overflow-wrap: anywhere; }
+#jinquan-clear-role strong { font-size: 16px; }
+#jinquan-clear-role span { color: var(--muted-strong); font-size: 12px; }
+#jinquan-clear-options { display: grid; gap: 9px; margin-top: 17px; }
+.jinquan-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  min-height: 52px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.jinquan-choice span { font-size: 13px; color: var(--muted-strong); }
+.jinquan-choice[data-jinquan=""] { border-color: var(--accent-edge); color: var(--accent-deep); background: var(--accent-soft); }
+.jinquan-choice.is-full { border-color: var(--danger-edge); background: var(--danger-soft); color: var(--danger); }
+button.jinquan-choice:hover { border-color: var(--accent); }
+#batch-jinquan-help, #batch-jinquan-error { font-size: 13px; margin-bottom: 6px; }
+.batch-jinquan {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 115px;
+  align-items: center;
+  gap: 6px;
+  border-radius: 10px;
+  padding: 3px 5px 3px 0;
+}
+.batch-jinquan:has(input:checked) { background: var(--teal-soft); }
+.batch-jinquan-balance {
+  display: inline-block;
+  margin-inline-start: 6px;
+  color: var(--muted-strong);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.batch-jinquan-readings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px 10px;
+  margin-top: 2px;
+  color: var(--muted-strong);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.batch-jinquan-readings > span { white-space: nowrap; }
+.batch-jinquan-readings .is-full { color: var(--danger); }
+.batch-jinquan-choice {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  font-size: 14px;
+  color: var(--ink);
+  background-color: var(--surface);
+}
+.batch-jinquan-choice:disabled { color: var(--muted); border-color: var(--line-soft); }
+.batch-jinquan-choice:has(option:checked:not([value=""])) { color: var(--accent-deep); background-color: var(--accent-soft); border-color: var(--accent-edge); }
+#jinquan-dialog { width: min(580px, calc(100% - 20px)); }
+#jinquan-form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 80px - var(--safe-top) - var(--safe-bottom));
+  gap: 10px;
+}
+#jinquan-form > :not(.jinquan-scroll) { flex: none; }
+#jinquan-form .dialog-header { margin: 0; align-items: center; }
+#jinquan-account, #jinquan-help { font-size: 13px; color: var(--muted-strong); overflow-wrap: anywhere; }
+#jinquan-account { margin-top: 3px; }
+#jinquan-search { padding: 6px 12px; min-height: 40px; border-radius: 12px; }
+#jinquan-search::-webkit-search-cancel-button { appearance: auto; }
+.jinquan-scroll {
+  min-height: 130px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 44px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.jinquan-table {
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.jinquan-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  padding: 8px 4px;
+  font-weight: 650;
+}
+.jinquan-table thead th:first-child { width: 46%; }
+.jinquan-table th:first-child { text-align: left; padding-inline-start: 12px; }
+.jinquan-table small { display: block; color: var(--muted-strong); font-weight: 400; font-size: 12px; }
+.jinquan-zone th { background: var(--surface-soft); color: var(--muted-strong); font-size: 12px; padding: 5px; }
+.jinquan-role > * { padding: 6px; border-bottom: 1px solid var(--line-soft); }
+.jinquan-role.is-target, .jinquan-role:focus-within { background: var(--hover); }
+.jinquan-role input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 3px;
+  min-height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  font-size: 16px;
+  text-align: center;
+  background: var(--surface);
+  color: var(--ink);
+}
+.jinquan-status {
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--danger-edge);
+  border-radius: 10px;
+  padding: 4px 1px;
+  font-size: clamp(12px, 3.3vw, 14px);
+  font-weight: 650;
+  white-space: nowrap;
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.jinquan-status:hover { border-color: var(--danger); }
+.jinquan-role input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
+.jinquan-role input[aria-invalid="true"] { border-color: var(--danger); background: var(--danger-soft); }
+#jinquan-empty { text-align: center; padding: 15px; }
+#jinquan-form .dialog-actions { margin: 0; justify-content: space-between; }
+@media (max-width: 560px) {
+  #jinquan-dialog { padding: 13px 11px; }
+  .batch-jinquan-readings { font-size: 11px; gap: 0 6px; }
+  .batch-jinquan { grid-template-columns: minmax(0, 1fr) 105px; }
+  .batch-jinquan-choice { padding-inline-start: 6px; }
+  #jinquan-form { gap: 8px; max-height: calc(100dvh - 62px - var(--safe-top) - var(--safe-bottom)); }
+  .jinquan-role > * { padding: 5px 3px; }
+  .jinquan-table th:first-child { padding-inline-start: 8px; }
+  .jinquan-table small { font-size: 11px; }
+}
+@media (max-width: 360px) {
+  #batch-dialog:has(.batch-jinquan) { width: calc(100% - 16px); max-width: none; padding: 12px 9px; }
+  .batch-jinquan { gap: 2px; grid-template-columns: minmax(0, 1fr) 98px; }
+  .batch-jinquan-choice:not([multiple]):not([size]) { padding-inline-end: 26px; background-position: right 6px center; }
 }

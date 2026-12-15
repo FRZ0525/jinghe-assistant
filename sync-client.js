@@ -88,9 +88,10 @@
 
   async function readCheckpoint() {
     const current = await latestCheckpoint(CHECKPOINT_KEY, CHECKPOINT_ID);
-    const latest = current || await latestCheckpoint(CHECKPOINT_DB, "state");
+    const previous = !current && await latestCheckpoint(CHECKPOINT_DB + "-state-v3", "state-v3");
+    const latest = current || previous || await latestCheckpoint(CHECKPOINT_DB, "state");
     return {
-      legacy: !current && Boolean(latest),
+      legacySchema: current || !latest ? 0 : previous ? 3 : 2,
       base: usableVersion(latest?.base) ? canonicalVersion(latest.base) : null,
       pending: usableVersion(latest?.pending) && latest.pending.data !== null ? canonicalVersion(latest.pending) : null,
     };
@@ -378,7 +379,7 @@
     }
 
     async function remember(base, pending = null) {
-      if (!checkpoint.legacy && sameVersion(checkpoint.base, base) && sameVersion(checkpoint.pending, pending)) return;
+      if (!checkpoint.legacySchema && sameVersion(checkpoint.base, base) && sameVersion(checkpoint.pending, pending)) return;
       checkpoint = { base, pending };
       await saveCheckpoint(base, pending);
     }
@@ -423,8 +424,8 @@
         const todayBase = alignToday(base.data, now);
         // Old tabs could cache a full server response alongside a stripped
         // local record. On migration, omissions are not intentional clears.
-        if (checkpoint.legacy && todayBase) {
-          for (const [record, key] of window.Tracker.profileOmissions(todayBase, todayLocal)) {
+        if (checkpoint.legacySchema && todayBase) {
+          for (const [record, key] of window.Tracker.profileOmissions(todayBase, todayLocal, checkpoint.legacySchema)) {
             delete record[key];
           }
         }
@@ -470,7 +471,7 @@
       if (pending && remote.revision > pending.revision && model.same(pending.data, remote.data)) {
         // The server already received the pending write. Do not mark an old
         // cache as upgraded until the local copy has also been reconciled.
-        if (checkpoint.legacy) checkpoint = { base: remote, pending: null, legacy: true };
+        if (checkpoint.legacySchema) checkpoint = { base: remote, pending: null, legacySchema: checkpoint.legacySchema };
         else await remember(remote);
       }
 

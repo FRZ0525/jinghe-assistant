@@ -7,7 +7,12 @@
   root.Tracker = tracker;
 })(typeof globalThis !== "undefined" ? globalThis : this, function createTracker() {
   const DAILY_RESET_HOUR = 6;
-  const SYNC_SCHEMA = 3;
+  const SYNC_SCHEMA = 4;
+  const JINQUAN_LIMIT = 10;
+  const JINQUAN_FIELDS = [
+    { key: "jinquanStory1Negative", label: "故事 1", status: "故事消极" },
+    { key: "jinquanElite1Negative", label: "精英 1", status: "精英消极" },
+  ];
   const ATTEMPT_MIN = 1;
   const ATTEMPT_MAX = 10;
   const ACCOUNT_LIMIT = 100;
@@ -287,6 +292,14 @@
       if (Number.isSafeInteger(entry.recordedAt) && entry.recordedAt >= 0 && entry.recordedAt <= 8_640_000_000_000_000) {
         clear.recordedAt = entry.recordedAt;
       }
+      const change = entry.jinquan;
+      if (change && JINQUAN_FIELDS.some(({ key }) => key === change.key)) {
+        clear.jinquan = { key: change.key };
+        const before = change.before;
+        if (before === null || (Number.isInteger(before) && before >= 0 && before < JINQUAN_LIMIT)) {
+          clear.jinquan.before = before;
+        }
+      }
       clears.push(clear);
     }
     return clears;
@@ -403,14 +416,21 @@
     }
   }
 
-  function recordRaidClear(server, account, character, raid) {
+  function recordRaidClear(server, account, character, raid, jinquanKey = "") {
     if (!server || !account || !character || !raid || raidOwner(account, raid) !== character ||
+        isCharacterArchived(character) || isRaidIgnored(character, raid.name) ||
         raidClearBlockers(account, character, raid).length) return null;
+    if (jinquanKey && (!isJinquanRaid(raid.name) || !canAddJinquan(character, jinquanKey))) return null;
     const clears = getRaidClears(raid);
     const id = globalThis.crypto?.randomUUID?.() ?? createId("raid-clear");
     const recordedAt = Date.now();
     const charge = debitRaidClear(server, account, character, raid);
-    writeRaidClears(raid, [...clears, { id, charge, recordedAt }]);
+    const clear = { id, charge, recordedAt };
+    if (jinquanKey) {
+      clear.jinquan = { key: jinquanKey, before: character[jinquanKey] ?? null };
+      character[jinquanKey] = (character[jinquanKey] ?? 0) + 1;
+    }
+    writeRaidClears(raid, [...clears, clear]);
     return id;
   }
 
@@ -421,6 +441,7 @@
     if (!chosen) return false;
     refundRaidClear(server, account, character, raid, chosen.charge);
     writeRaidClears(raid, clears.filter((clear) => clear !== chosen));
+    if (chosen.jinquan?.before !== undefined) undoJinquan(character, chosen.jinquan);
     return true;
   }
 
@@ -619,8 +640,63 @@
     return profile;
   }
 
+  // These are readings from the game, independent of today's clears or active raids.
+  function normalizeJinquanCount(value) {
+    const text = profileText(value);
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(text)) return undefined;
+    const count = Number(text.replace(/,/g, ""));
+    return Number.isSafeInteger(count) && count <= Math.floor(Number.MAX_SAFE_INTEGER / CHARACTER_LIMIT)
+      ? Math.min(count, JINQUAN_LIMIT) : undefined;
+  }
+
+  function jinquanStatuses(character) {
+    return JINQUAN_FIELDS.filter(({ key }) => character[key] >= JINQUAN_LIMIT).map(({ status }) => status);
+  }
+
+  function isJinquanRaid(name) {
+    const normalized = raidNameKey(name);
+    return normalized === "金权蚀局" || normalized === "金权";
+  }
+
+  function canAddJinquan(character, key) {
+    return JINQUAN_FIELDS.some((field) => field.key === key) && (character[key] ?? 0) < JINQUAN_LIMIT;
+  }
+
+  // null means the field was blank. A missing baseline means a manual correction superseded this increment.
+  function linkedJinquanChanges(character, key) {
+    return character.raids.flatMap((raid) => raid.clearsToday || [])
+      .map((clear) => clear.jinquan)
+      .filter((change) => change?.key === key && change.before !== undefined);
+  }
+
+  function setJinquanCount(character, key, value) {
+    if (!JINQUAN_FIELDS.some((field) => field.key === key)) return;
+    const next = normalizeJinquanCount(value);
+    if ((value !== undefined && next === undefined) || character[key] === next) return;
+    for (const change of linkedJinquanChanges(character, key)) delete change.before;
+    if (next === undefined) delete character[key];
+    else character[key] = next;
+  }
+
+  function undoJinquan(character, { key, before }) {
+    const remaining = linkedJinquanChanges(character, key);
+    const prior = before ?? 0;
+    const expected = Math.max(prior, ...remaining.map((change) => change.before ?? 0)) + 1;
+    if (character[key] !== expected) return;
+    if (expected === 1 && before === null) delete character[key];
+    else character[key]--;
+    // Earlier clears may be undone first. Keep the later baselines in step.
+    for (const change of remaining) {
+      if (change.before > prior) change.before = change.before === prior + 1 ? before : change.before - 1;
+    }
+  }
+
   function normalizeCharacterMeta(value, activeRaids) {
     const meta = {};
+    for (const { key } of JINQUAN_FIELDS) {
+      const count = normalizeJinquanCount(value?.[key]);
+      if (count !== undefined) meta[key] = count;
+    }
     if (typeof value?.job === "string" && value.job.trim()) {
       meta.job = value.job.trim().slice(0, JOB_LIMIT);
     }
@@ -850,7 +926,7 @@
 
   // Compare normalized records by sibling ID, not by display name or array
   // position. A legacy tab can omit fields even at the latest revision.
-  function profileOmissions(previous, next) {
+  function profileOmissions(previous, next, sourceSchema = 0) {
     const missing = [];
     const byId = (rows) => new Map((rows || []).map((row) => [row.id, row]));
     function check(before, after, key) {
@@ -862,13 +938,16 @@
         const zones = byId(accounts.get(account.id)?.zones);
         for (const zone of account.zones) {
           const target = zones.get(zone.id);
-          check(zone, target, "grandAnthemExpiresAt");
+          if (sourceSchema < 3) check(zone, target, "grandAnthemExpiresAt");
           const characters = byId(target?.characters);
           for (const character of zone.characters) {
             const other = characters.get(character.id);
-            check(character, other, "uid");
-            check(character, other, "resistance");
-            check(character, other, "smallAnthemExpiresAt");
+            if (sourceSchema < 3) {
+              check(character, other, "uid");
+              check(character, other, "resistance");
+              check(character, other, "smallAnthemExpiresAt");
+            }
+            for (const { key } of JINQUAN_FIELDS) check(character, other, key);
           }
         }
       }
@@ -1785,6 +1864,13 @@
     DAILY_RESET_HOUR: DAILY_RESET_HOUR,
     SYNC_SCHEMA,
     profileOmissions,
+    JINQUAN_FIELDS,
+    JINQUAN_LIMIT,
+    normalizeJinquanCount,
+    jinquanStatuses,
+    isJinquanRaid,
+    canAddJinquan,
+    setJinquanCount,
     ACCOUNT_LIMIT: ACCOUNT_LIMIT,
     CHARACTER_LIMIT: CHARACTER_LIMIT,
     BACKUP_LIMIT: BACKUP_LIMIT,

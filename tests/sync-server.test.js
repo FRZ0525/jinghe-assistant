@@ -304,7 +304,7 @@ test("an old page cannot strip profile fields even after reading the newest sync
   const history = await (await service.request("/api/sync/history", { cookie })).json();
   assert.equal(history.items.length, 1);
 
-  // A previous release that keeps all four fields can still update progress.
+  // A previous release that keeps all profile fields can still update progress.
   const compatible = structuredClone(saved.data);
   compatible.servers.regular.accounts[0].zones[0].characters[0].staminaDone = false;
   assert.equal((await put(1, compatible)).status, 200);
@@ -315,6 +315,15 @@ test("an old page cannot strip profile fields even after reading the newest sync
   const cleared = await put(2, legacy, Tracker.SYNC_SCHEMA);
   assert.equal(cleared.status, 200);
   assert.deepEqual(await cleared.json(), { revision: 3, data: legacy });
+
+  const withCounts = structuredClone(legacy);
+  const role = withCounts.servers.regular.accounts[0].zones[0].characters[0];
+  Object.assign(role, { jinquanStory1Negative: 0, jinquanElite1Negative: 27 });
+  assert.equal((await put(3, withCounts, Tracker.SYNC_SCHEMA)).status, 200);
+  assert.equal((await put(4, legacy, 3)).status, 412);
+  role.jinquanElite1Negative = 10; // Server stores only the threshold, even if a client sends more.
+  assert.deepEqual(await (await service.request(path, { cookie })).json(), { revision: 4, data: withCounts });
+  assert.equal((await put(4, legacy, Tracker.SYNC_SCHEMA)).status, 200);
 });
 
 test("sessions store only hashes and progress persists across restart", async () => {

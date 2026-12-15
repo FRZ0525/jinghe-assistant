@@ -57,6 +57,8 @@
     uid: "UID",
     power: "战力",
     resistance: "抗魔",
+    jinquanStory1Negative: "金权消极 · 故事 1",
+    jinquanElite1Negative: "金权消极 · 精英 1",
     smallAnthemExpiresAt: "小赞歌到期",
     grandAnthemExpiresAt: "大赞歌到期",
     job: "职业",
@@ -184,7 +186,15 @@
     ));
     const group = shared ? quotaGroup(identity, path)
       : { id: JSON.stringify(["raid-progress", ...identity]), path: [...path, "通关与次数"], kind: "value" };
-    const detail = (raid) => conflictValue(raid.remaining + " 次剩余", "今日已打 " + Tracker.getRaidClears(raid).length + " 次");
+    const detail = (raid) => {
+      const clears = Tracker.getRaidClears(raid);
+      const notes = ["今日已打 " + clears.length + " 次"];
+      for (const { key, label } of Tracker.JINQUAN_FIELDS) {
+        const count = clears.filter(({ jinquan }) => jinquan?.key === key && jinquan.before !== undefined).length;
+        if (count) notes.push(label + " 消极 +" + count);
+      }
+      return conflictValue(raid.remaining + " 次剩余", notes.join(" · "));
+    };
     recordConflict(selection.conflicts, group.id, group.path, group.kind, JSON.stringify([...identity, "clearsToday"]),
       [...path, "通关与次数"], detail(local), detail(remote));
     return chooseSide(selection, group.id) === "remote" ? there : here;
@@ -675,6 +685,50 @@
     return data === missing || data === undefined ? null : JSON.parse(JSON.stringify(data));
   }
 
+  // The quota resolver can reject a whole clear after the character fields have been merged.
+  // Keep only the increments belonging to the chosen clears, leaving independent manual edits alone.
+  function alignJinquanCounts(data, base, local, remote, selection) {
+    if (!Tracker || !data?.servers) return;
+    function linkedIds(row, key) {
+      return Tracker.getRaidClears(row?.raid)
+        .filter(({ jinquan }) => jinquan?.key === key && jinquan.before !== undefined)
+        .map(({ id }) => id).sort();
+    }
+    for (const serverId of serverIds) {
+      const [previous, here, there, merged] = [base, local, remote, data]
+        .map((doc) => allRaidRows(doc?.servers?.[serverId] || {}));
+      for (const [id, result] of merged) {
+        const a = here.get(id);
+        const b = there.get(id);
+        if (!a || !b || ![previous.get(id), a, b].some((row) =>
+          Array.isArray(row?.raid.clearsToday) && row.raid.clearsToday.some((entry) => entry?.jinquan)
+        )) continue;
+        for (const { key } of Tracker.JINQUAN_FIELDS) {
+          const left = linkedIds(a, key);
+          const right = linkedIds(b, key);
+          if (sameAt(left, right)) continue;
+          const kept = linkedIds(result, key);
+          const selected = sameAt(kept, left) ? a : sameAt(kept, right) ? b : null;
+          if (!selected) continue;
+          const discarded = selected === a ? right : left;
+          const fieldId = JSON.stringify(["field", "servers", serverId, "accounts", result.account.id,
+            "zones", result.zone.id, "characters", result.character.id, key]);
+          const explicitField = Boolean(selection?.choices && own(selection.choices, fieldId));
+          if (!explicitField && !sameAt(discarded, linkedIds(previous.get(id), key))) {
+            if (selected.character[key] === undefined) delete result.character[key];
+            else result.character[key] = selected.character[key];
+          } else if (kept.length && result.character[key] !== selected.character[key]) {
+            // The simultaneous manual correction (or explicit field pick) won. Future undo must leave its value untouched.
+            result.raid.clearsToday = Tracker.getRaidClears(result.raid);
+            for (const clear of result.raid.clearsToday) {
+              if (clear.jinquan?.key === key) delete clear.jinquan.before;
+            }
+          }
+        }
+      }
+    }
+  }
+
   function merge(base, local, remote, prefer) {
     const conflicts = new Map();
     const anchor = base == null ? missing : base;
@@ -685,6 +739,7 @@
     inspectTracking(data, base, local, remote, selection);
     mergeAccountQuotas(data, base, local, remote, selection);
     if (conflicts.size) {
+      alignJinquanCounts(data, base, local, remote, selection);
       // Discover configuration dependencies revealed by taking the other branch.
       const opposite = { prefer: choice === "local" ? "remote" : "local" };
       const alternative = copy(mergeAt(anchor, local, remote, "document", [], [], opposite));
